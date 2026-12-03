@@ -82,12 +82,17 @@ systemd-cgls --user-unit app-zeron.slice
 it and its first child are in the new scope and that its `oom_score_adj` is
 300. It skips itself without a systemd user manager (CI containers).
 
+## Memory guard
+
+On top of the scopes, the [memory guard](memory-guard.md) watches each agent's
+memory (the scope's `memory.current`) and the machine's (PSI, `MemAvailable`,
+swap), warns when it runs short, and as a last resort stops the heaviest build
+an agent started, or the agent itself. It runs on macOS and Windows too.
+
 ## Not done
 
 Prior art: t3code puts agents in per-agent scopes the same way.
 
-- A memory-pressure warning (PSI with hysteresis) in the UI that lists the
-  heaviest agents with a Force stop (`cgroup.kill`).
 - Holding back new agent spawns while pressure is severe.
 - Spawning through a small helper process so the engine never forks.
 - macOS and Windows containment (a Job Object per agent on Windows).

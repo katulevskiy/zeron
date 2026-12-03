@@ -1203,6 +1203,7 @@ mod tests {
     }
 }
 
+pub mod memory_guard;
 pub mod owned;
 pub mod registry;
 #[cfg(target_os = "linux")]

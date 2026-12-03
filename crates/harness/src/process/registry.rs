@@ -59,16 +59,16 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 }
 
 pub fn spawn(command: &mut Command) -> std::io::Result<Child> {
+    let program = command
+        .as_std()
+        .get_program()
+        .to_string_lossy()
+        .into_owned();
+    let origin = env_of(command, zeron_proto::ORIGIN_ENV);
     #[cfg(unix)]
     {
         let cwd = command.as_std().get_current_dir().map(Path::to_path_buf);
-        let program = command
-            .as_std()
-            .get_program()
-            .to_string_lossy()
-            .into_owned();
         let claude_config = claude_config_of(command);
-        let origin = env_of(command, zeron_proto::ORIGIN_ENV);
         #[cfg(target_os = "linux")]
         let child = {
             let label = scope_label(&program, origin.as_deref());
@@ -78,12 +78,97 @@ pub fn spawn(command: &mut Command) -> std::io::Result<Child> {
         #[cfg(not(target_os = "linux"))]
         let child = command.spawn()?;
         if let Some(pid) = child.id() {
+            remember_live(&child, pid as i32, &program, origin.clone());
             record(pid as i32, program, cwd, claude_config, origin);
         }
         Ok(child)
     }
     #[cfg(not(unix))]
-    command.spawn()
+    {
+        let child = command.spawn()?;
+        if let Some(pid) = child.id() {
+            remember_live(&child, pid as i32, &program, origin);
+        }
+        Ok(child)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LiveAgent {
+    pub pid: i32,
+    pub start: Option<u64>,
+    pub program: String,
+    pub pgid: i32,
+    pub origin: Option<String>,
+    #[cfg(windows)]
+    pub(crate) job: std::sync::Weak<crate::windows_process::Job>,
+}
+
+impl LiveAgent {
+    pub fn chat_id(&self) -> Option<&str> {
+        self.origin.as_deref()?.strip_prefix("chat:")
+    }
+
+    pub fn name(&self) -> String {
+        let path = Path::new(&self.program);
+        #[cfg(windows)]
+        let name = path.file_stem();
+        #[cfg(not(windows))]
+        let name = path.file_name();
+        name.map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.program.clone())
+    }
+
+    pub(crate) fn alive(&self) -> bool {
+        #[cfg(unix)]
+        {
+            super::still_same(self.pid, self.start) && !super::proc_table::zombie(self.pid)
+        }
+        #[cfg(windows)]
+        {
+            self.job.strong_count() > 0
+        }
+        #[cfg(not(any(unix, windows)))]
+        false
+    }
+}
+
+static LIVE: std::sync::Mutex<Vec<LiveAgent>> = std::sync::Mutex::new(Vec::new());
+
+fn live() -> std::sync::MutexGuard<'static, Vec<LiveAgent>> {
+    LIVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn remember_live(child: &Child, pid: i32, program: &str, origin: Option<String>) {
+    #[cfg(unix)]
+    let agent = {
+        let _ = child;
+        LiveAgent {
+            pid,
+            start: super::proc_table::start_time(pid),
+            program: program.to_owned(),
+            pgid: unsafe { libc::getpgid(pid) },
+            origin,
+        }
+    };
+    #[cfg(windows)]
+    let agent = LiveAgent {
+        pid,
+        start: None,
+        program: program.to_owned(),
+        pgid: pid,
+        origin,
+        job: std::sync::Arc::downgrade(&child.job),
+    };
+    let mut live = live();
+    live.retain(|known| known.pid != pid && known.alive());
+    live.push(agent);
+}
+
+pub fn live_agents() -> Vec<LiveAgent> {
+    let mut live = live();
+    live.retain(LiveAgent::alive);
+    live.clone()
 }
 
 #[cfg(target_os = "linux")]
@@ -98,7 +183,6 @@ fn scope_label(program: &str, origin: Option<&str>) -> String {
     }
 }
 
-#[cfg(unix)]
 fn env_of(command: &Command, name: &str) -> Option<String> {
     command
         .as_std()
@@ -185,6 +269,7 @@ fn record(
 }
 
 pub(crate) fn forget(pid: u32) {
+    live().retain(|known| known.pid != pid as i32);
     #[cfg(unix)]
     {
         #[cfg(target_os = "linux")]
@@ -197,8 +282,6 @@ pub(crate) fn forget(pid: u32) {
             write_ledgers(&mut state);
         }
     }
-    #[cfg(not(unix))]
-    let _ = pid;
 }
 
 #[cfg(unix)]
@@ -868,17 +951,19 @@ mod tests {
         ));
 
         let mut cmd_a = Command::new("/bin/sh");
-        cmd_a
-            .args(["-c", "sleep 30 & wait"])
-            .env(zeron_proto::ORIGIN_ENV, zeron_proto::chat_origin("peer-chat-a"));
+        cmd_a.args(["-c", "sleep 30 & wait"]).env(
+            zeron_proto::ORIGIN_ENV,
+            zeron_proto::chat_origin("peer-chat-a"),
+        );
         crate::process::owned::configure(&mut cmd_a);
         let mut child_a = crate::process::owned::Child::new(spawn(&mut cmd_a).unwrap());
         let pid_a = child_a.id().unwrap();
 
         let mut cmd_b = Command::new("/bin/sh");
-        cmd_b
-            .args(["-c", "sleep 30 & wait"])
-            .env(zeron_proto::ORIGIN_ENV, zeron_proto::chat_origin("peer-chat-b"));
+        cmd_b.args(["-c", "sleep 30 & wait"]).env(
+            zeron_proto::ORIGIN_ENV,
+            zeron_proto::chat_origin("peer-chat-b"),
+        );
         crate::process::owned::configure(&mut cmd_b);
         let mut child_b = crate::process::owned::Child::new(spawn(&mut cmd_b).unwrap());
         let pid_b = child_b.id().unwrap();
@@ -891,7 +976,10 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(!desc_a.is_empty(), "expected descendant process under chat-a");
+        assert!(
+            !desc_a.is_empty(),
+            "expected descendant process under chat-a"
+        );
         let child_of_a = desc_a[0].pid as u32;
         let child_ppid = super::super::proc_table::read()
             .into_iter()
@@ -930,8 +1018,14 @@ mod tests {
         assert!(authorize_peer_pid_for_chat(pid_b, "peer-chat-b"));
         assert!(!authorize_peer_pid_for_chat(pid_a, "peer-chat-b"));
         assert!(!authorize_peer_pid_for_chat(child_of_a, "peer-chat-b"));
-        assert!(!authorize_peer_pid_for_chat(std::process::id(), "peer-chat-a"));
-        assert!(!authorize_peer_pid_for_chat(pid_a, "peer-chat-unregistered"));
+        assert!(!authorize_peer_pid_for_chat(
+            std::process::id(),
+            "peer-chat-a"
+        ));
+        assert!(!authorize_peer_pid_for_chat(
+            pid_a,
+            "peer-chat-unregistered"
+        ));
 
         {
             let mut st = state();
