@@ -3175,8 +3175,18 @@ mod tests {
         apply_headless(&app_root, "0.2.11").unwrap();
         let running = app_root.join("0.2.9").join("zeron");
         std::fs::copy("/bin/sleep", &running).unwrap();
-        let mut app = std::process::Command::new(&running).arg("30").spawn().unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut app = loop {
+            match std::process::Command::new(&running).arg("30").spawn() {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                spawned => break spawned.unwrap(),
+            }
+        };
         while !process_runs_from(&app_root.join("0.2.9")) {
             assert!(std::time::Instant::now() < deadline, "the running app wasn't found");
             std::thread::sleep(std::time::Duration::from_millis(10));
