@@ -548,6 +548,14 @@ return function(): Node
 				exit = motion.transition({ opacity = 0, duration = 100 }),
 			}),
 		},
+		ui.div {
+			absolute = true,
+			right = "$space.4",
+			top = ui.raw(50, "clears the 42 title bar"),
+			boundary.screen(boundary.named("shell.boundary.screen.memory"), "@app/screens/engine/memory", function(memory): Node
+				return memory.Banner()
+			end, { pass = true }),
+		},
 		ds.toast.Host {},
 		MenuAt.Host {},
 		boundary.screen(boundary.named("shell.boundary.screen.update_watch"), "@app/screens/engine/update", function(update): Node

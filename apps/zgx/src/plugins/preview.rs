@@ -60,6 +60,7 @@ pub const BLOCKED: &[&str] = &[
     "github.disconnect",
     "github.forget",
     "engine.restart",
+    "engine.memory_stop",
     "billing.checkout",
     "cloud.wake",
     "cloud.sleep",

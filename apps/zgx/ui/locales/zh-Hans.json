@@ -1234,6 +1234,17 @@
         "off": "退出时，Zeron 会在对话完成后停止。",
         "terms": "后台 退出 关闭 引擎 智能体 运行 停止 内存 电池 background quit close engine agents"
       },
+      "memory_guard": {
+        "label": "内存不足时",
+        "off": "关闭",
+        "warn": "提醒",
+        "auto": "自动停止",
+        "off_description": "Zeron 不监视内存。",
+        "warn_description": "Zeron 会提醒你，并列出占用最多的智能体。",
+        "auto_description": "Zeron 会提醒你；如果机器即将耗尽内存，会停止占用最多的构建。",
+        "env": "此引擎由 {name} 设置。",
+        "terms": "内存 交换 内存不足 守护 停止 构建 智能体 memory ram swap out of memory oom guard pressure stop build kill agents"
+      },
       "async_delegation": {
         "label": "在后台委派",
         "description": "代理将工作交给任意提供方或设备上的子代理，结束自己的回合，并在有结果时被唤醒。关闭后，代理会逐个等待。对每个对话的下一回合生效。",
@@ -2776,7 +2787,8 @@
         "settings": "设置",
         "update_watch": "更新监视器",
         "search": "搜索",
-        "new_project": "新建项目"
+        "new_project": "新建项目",
+        "memory": "内存警告"
       }
     },
     "title_bar": {
@@ -3637,6 +3649,20 @@
       "detail": "要在后台继续运行直到完成，还是现在停止？",
       "keep": "继续运行",
       "stop": "立即停止"
+    },
+    "memory": {
+      "title": "内存不足",
+      "title_critical": "这台机器的内存快用完了",
+      "free": "{total} GB 中还剩 {free} GB。",
+      "warn": "停止一个构建或智能体来释放内存。",
+      "auto": "如果内存耗尽，Zeron 会停止占用最多的构建。",
+      "size": "{gb} GB",
+      "with_build": "{size}，{name} {build}",
+      "stop_build": "停止构建",
+      "stop_agent": "停止智能体",
+      "stop_build_tip": "停止它正在运行的任务（例如构建）。智能体会继续工作，并看到任务失败。",
+      "stop_agent_tip": "停止这个智能体及其启动的所有进程。",
+      "not_stopped": "无法停止"
     }
   },
   "account": {

@@ -21,6 +21,7 @@ search.index(M.ID, ui.t("settings.general.title"), ui.t("settings.general.terms"
 	{ key = "escape_stops", title = ui.t("settings.general.escape_stops.label"), terms = ui.t("settings.general.escape_stops.terms") },
 	{ key = "close_panel", title = ui.t("settings.general.close_panel.label"), terms = ui.t("settings.general.close_panel.terms") },
 	{ key = "keep_running", title = ui.t("settings.general.keep_running.label"), terms = ui.t("settings.general.keep_running.terms") },
+	{ key = "memory_guard", title = ui.t("settings.general.memory_guard.label"), terms = ui.t("settings.general.memory_guard.terms") },
 	{ key = "hide_emails", title = ui.t("settings.general.hide_emails.label"), section = ui.t("settings.general.privacy"), terms = ui.t("settings.general.hide_emails.terms") },
 	{ key = "keep_chats_local", title = ui.t("settings.general.keep_chats_local.label"), section = ui.t("settings.general.privacy"), terms = ui.t("settings.general.keep_chats_local.terms") },
 	{ key = "thread_naming", title = ui.t("settings.general.thread_naming.label"), terms = ui.t("settings.general.thread_naming.terms") },
@@ -43,6 +44,8 @@ local worktrees = ui.state("settings_worktrees", nil :: Worktrees?)
 local titles = ui.state("settings_titles", nil :: Titles?)
 type Background = { keepRunningAfterQuit: boolean }
 local background = ui.state("settings_background", nil :: Background?)
+type MemoryGuard = { mode: string, locked: boolean? }
+local memory_guard = ui.state("settings_memory_guard", nil :: MemoryGuard?)
 local failed = ui.state("settings_engine_failed", {} :: { [string]: string })
 
 local function engine(method: string, params: { [string]: any }?): any
@@ -87,6 +90,7 @@ local function load_all()
 	load("worktrees", "GetWorktreeSettings", worktrees)
 	load("titles", "GetTitleSettings", titles)
 	load("background", "GetBackgroundSettings", background)
+	load("memory_guard", "GetMemoryGuard", memory_guard)
 end
 
 local function change(name: string, into: State<any>, next: any, method: string, params: { [string]: any })
@@ -177,6 +181,57 @@ local function naming(): Node
 				end
 				local harness, model = string.match(v, "^([^/]+)/(.+)$")
 				change("titles", titles, { harness = harness, model = model }, "SetTitleSettings", { harness = harness, model = model })
+			end,
+		}
+	end)()
+end
+
+local function guard_label(mode: string): Message
+	if mode == "off" then
+		return ui.t("settings.general.memory_guard.off")
+	elseif mode == "autoStop" then
+		return ui.t("settings.general.memory_guard.auto")
+	end
+	return ui.t("settings.general.memory_guard.warn")
+end
+local function guard_description(mode: string): Message
+	if mode == "off" then
+		return ui.t("settings.general.memory_guard.off_description")
+	elseif mode == "autoStop" then
+		return ui.t("settings.general.memory_guard.auto_description")
+	end
+	return ui.t("settings.general.memory_guard.warn_description")
+end
+local function guarding(): Node
+	return ui.component(function(): Node
+		local chosen = ui.use_state("warn")
+		ui.effect(function()
+			local g = memory_guard:get()
+			if g and g.mode ~= chosen:peek() then
+				chosen:set(g.mode)
+			end
+		end)
+		return ds.Select {
+			value = chosen,
+			name = ui.t("settings.general.memory_guard.label"),
+			w = 140,
+			disabled = function(): boolean
+				local g = memory_guard:get()
+				return g == nil or g.locked == true
+			end,
+			options = function(): { any }
+				local out = {}
+				for _, mode in { "off", "warn", "autoStop" } do
+					table.insert(out, { value = mode, label = guard_label(mode):get() })
+				end
+				return out
+			end,
+			on_change = function(mode: string)
+				local g = memory_guard:peek()
+				if g and g.mode == mode then
+					return
+				end
+				change("memory_guard", memory_guard, { mode = mode, locked = false }, "SetMemoryGuard", { mode = mode })
 			end,
 		}
 	end)()
@@ -275,6 +330,22 @@ function M.view(): Node
 					end, function()
 						return background:get() == nil
 					end),
+				}),
+				row("memory_guard", {
+					label = ui.t("settings.general.memory_guard.label"),
+					description = function()
+						if failed:get().memory_guard then
+							return says(failed:get().memory_guard):get()
+						end
+						local g = memory_guard:get()
+						if g == nil then
+							return ui.t("common.loading"):get()
+						elseif g.locked then
+							return ui.t("settings.general.memory_guard.env", { name = "ZERON_MEMORY_GUARD" }):get()
+						end
+						return guard_description(g.mode):get()
+					end,
+					control = guarding(),
 				}),
 			},
 		},

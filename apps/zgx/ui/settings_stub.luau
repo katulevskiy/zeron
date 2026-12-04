@@ -102,6 +102,7 @@ local engine: { [string]: any } = {
 	GetCodeMode = { supported = { "codex", "muse" }, enabled = {} },
 	GetZeronMcpOnly = { supported = { "claude-code", "codex", "pi" }, on = {} },
 	GetBackgroundSettings = { keepRunningAfterQuit = true },
+	GetMemoryGuard = { mode = "warn", locked = false },
 }
 local banners = { desktop = true, background_only = true, agent_updates = true }
 
@@ -285,6 +286,8 @@ local answers: { [string]: (arg: any) -> any } = {
 				engine[get] = w
 			elseif m == "SetTitleSettings" or m == "SetBackgroundSettings" then
 				engine[get] = arg.params
+			elseif m == "SetMemoryGuard" then
+				engine[get] = { mode = arg.params.mode, locked = false }
 			elseif m == "SetZeronMcpOnly" then
 				local cur = engine[get]
 				local on = table.clone(cur.on)

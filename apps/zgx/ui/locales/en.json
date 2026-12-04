@@ -1234,6 +1234,17 @@
         "off": "When you quit, Zeron stops once its chats are done.",
         "terms": "background quit close engine agents running stop memory battery"
       },
+      "memory_guard": {
+        "label": "When memory runs low",
+        "off": "Off",
+        "warn": "Warn",
+        "auto": "Auto-stop",
+        "off_description": "Zeron doesn't watch memory.",
+        "warn_description": "Zeron warns you and lists the agents using the most.",
+        "auto_description": "Zeron warns you, and stops the heaviest build if the machine is about to run out.",
+        "env": "Set by {name} for this engine.",
+        "terms": "memory ram swap out of memory oom guard pressure stop build kill agents"
+      },
       "async_delegation": {
         "label": "Delegate in the background",
         "description": "Agents hand work to subagents on any provider or device, end their turn, and are woken with the results. Off, they wait for each one. Applies to each chat's next turn.",
@@ -2776,7 +2787,8 @@
         "settings": "Settings",
         "update_watch": "The update watch",
         "search": "Search",
-        "new_project": "New project"
+        "new_project": "New project",
+        "memory": "The memory warning"
       }
     },
     "title_bar": {
@@ -3637,6 +3649,20 @@
       "detail": "Keep running in the background until they finish, or stop them now?",
       "keep": "Keep Running",
       "stop": "Stop Them Now"
+    },
+    "memory": {
+      "title": "Memory is running low",
+      "title_critical": "The machine is almost out of memory",
+      "free": "{free} GB free of {total} GB.",
+      "warn": "Stop a build or an agent to free some up.",
+      "auto": "If it runs out, Zeron stops the heaviest build.",
+      "size": "{gb} GB",
+      "with_build": "{size}, {name} {build}",
+      "stop_build": "Stop build",
+      "stop_agent": "Stop agent",
+      "stop_build_tip": "Stops what it's running, such as a build. The agent keeps going and sees it fail.",
+      "stop_agent_tip": "Stops this agent and everything it started.",
+      "not_stopped": "Couldn't stop it"
     }
   },
   "account": {

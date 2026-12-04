@@ -16,6 +16,7 @@ mod completion;
 mod desktop_blur;
 mod engine;
 mod engine_update;
+mod memory_guard;
 mod editor_menu;
 mod errors;
 mod favicons;
@@ -627,6 +628,7 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
         terminal::install(cx, &host);
         session_home::install(&host);
         engine_update::install(cx, &host);
+        memory_guard::install(cx, &host);
         chat::install(cx, &host);
         dictation::install(cx, &host);
         visuals::install(cx, &host);
