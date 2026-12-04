@@ -89,6 +89,9 @@ local function detail_of(a: Agent): string
 			build = locale.s("engine.memory.size", { gb = string.format("%.1f", a.heaviest.gb) }),
 		})
 	end
+	if title_of(a) == a.program then
+		return size
+	end
 	return `{a.program} · {size}`
 end
 

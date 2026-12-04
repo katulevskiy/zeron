@@ -95,33 +95,5 @@ Prior art: t3code puts agents in per-agent scopes the same way.
 
 - Holding back new agent spawns while pressure is severe.
 - Spawning through a small helper process so the engine never forks.
-- macOS and Windows containment (a Job Object per agent on Windows).
-
-## Memory guard: engine and UI
-
-The engine starts one `memory_guard::Guard` (harness) when it's assembled:
-`crates/engine/src/memory_guard.rs`.
-
-- **Mode**: `ZERON_MEMORY_GUARD` (`off`, `warn`, `auto`) wins and locks the
-  setting; otherwise `memory-guard.json` in the engine's data dir
-  (`{"mode":"off"|"warn"|"autoStop"}`), else `default_mode()`. Settings →
-  General → "When memory runs low" (Off / Warn / Auto-stop) writes it.
-- **RPC** (capability `memory-guard-v1`): `GetMemoryGuard` and the stream
-  `WatchMemoryGuard` answer `{ mode, locked, snapshot }`; `SetMemoryGuard
-  { mode }`; `ForceStopMemory { agentPid, wholeAgent }`. The last two are
-  local only: not agents, not other devices. The stream sends a snapshot when
-  the pressure level changes and at most every 10 s otherwise, so a 2 s
-  sample rate doesn't repaint the app.
-- **A stop is noted in its chat** (`Stopped.chat_id`), automatic or forced:
-  "Memory guard stopped `cargo test` (14.2 GB): the machine was out of
-  memory." Mid-turn it goes into the running reply as an error part, so the
-  turn carries on; otherwise it's an entry of its own. The agent itself learns
-  from its command failing; nothing is sent to it, so a stop never starts a
-  turn.
-- **zgx**: `src/memory_guard.rs` follows the stream into shared state
-  `engine.memory` (the three heaviest agents, sizes in GB) and offers the host
-  action `engine.memory_stop`. `ui/screens/engine/memory.luau` floats a card
-  under the title bar from Elevated up (stronger at Critical) naming each
-  agent's chat, with Stop build (its heaviest descendant, when there is one)
-  and Stop agent. Dismissing it holds until the level rises, or until it
-  settles to Normal and comes back. `ui/tests/memory_guard.test.luau`.
+- Containment like this on macOS. Windows agents already run in a Job Object
+  each.
