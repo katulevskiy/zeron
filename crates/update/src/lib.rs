@@ -1373,7 +1373,11 @@ pub fn process_runs_from(dir: &Path) -> bool {
                 })
             })
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        windows::process_runs_from(dir)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = dir;
         false

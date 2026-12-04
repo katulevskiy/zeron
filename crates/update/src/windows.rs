@@ -1,4 +1,5 @@
 use std::io::Read;
+use std::os::windows::ffi::OsStringExt as _;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -220,7 +221,7 @@ fn leave_github_feed(directory: &Path) {
     }
 }
 
-fn remove_version_files(directory: &Path, keep: Option<&str>) {
+fn remove_version_files(directory: &Path, keep: &[&str]) {
     let installed = directory.join(BETA);
     let Ok(entries) = std::fs::read_dir(&installed) else {
         return;
@@ -229,11 +230,65 @@ fn remove_version_files(directory: &Path, keep: Option<&str>) {
         let name = entry.file_name();
         if name.to_string_lossy().starts_with('.') {
             let _ = std::fs::remove_dir_all(entry.path());
-        } else if keep.is_none_or(|keep| name != keep) {
+        } else if !keep.iter().any(|keep| name == *keep) && !process_runs_from(&entry.path()) {
             remove_whole(&entry.path());
         }
     }
     let _ = std::fs::remove_dir(&installed);
+}
+
+fn spelt(path: &Path) -> String {
+    spelling(&path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
+}
+
+fn spelling(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    let path = match path.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned(),
+    };
+    path.trim_end_matches(['\\', '/']).replace('/', r"\").to_lowercase()
+}
+
+fn inside(path: &str, dir: &str) -> bool {
+    path.strip_prefix(dir).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
+}
+
+pub(super) fn process_runs_from(dir: &Path) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+
+    let dir = spelt(dir);
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return true;
+        }
+        let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut path = vec![0u16; 32_768];
+        let mut found = false;
+        let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+        while more && !found {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
+            if !process.is_null() {
+                let mut length = path.len() as u32;
+                if QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, path.as_mut_ptr(), &mut length) != 0 {
+                    let image = std::ffi::OsString::from_wide(&path[..length as usize]);
+                    found = inside(&spelling(Path::new(&image)), &dir);
+                }
+                CloseHandle(process);
+            }
+            more = Process32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+        found
+    }
 }
 
 pub async fn stage(
@@ -476,7 +531,9 @@ fn apply_locked(staged: &Path, directory: &Path, relaunch: bool) -> anyhow::Resu
     install_version_files(staged, directory)?;
     swap_into_place(staged, &installed)?;
     let packaged_update = staged.with_file_name(PACKAGE).join(BETA).is_dir();
-    remove_version_files(directory, version.filter(|_| packaged_update));
+    let mut keep = vec![super::app_version()];
+    keep.extend(version.filter(|_| packaged_update));
+    remove_version_files(directory, &keep);
     if let Some(version) = version {
         refresh_installer_version(directory, version);
         let _ = std::fs::write(directory.join(VERSION_FILE), version);
@@ -603,7 +660,10 @@ pub fn cleanup_previous_image() {
         if let Some(directory) = exe.parent() {
             let own = super::app_version();
             let beta = super::Channel::of_version(own) == super::Channel::Beta;
-            remove_version_files(directory, (beta || packaged()).then_some(own));
+            if !directory.join(BACKUP).exists() {
+                let keep: &[&str] = if beta || packaged() { &[own] } else { &[] };
+                remove_version_files(directory, keep);
+            }
             if packaged() {
                 leave_github_feed(directory);
             }
@@ -686,12 +746,6 @@ fn read_string(key: windows_sys::Win32::System::Registry::HKEY, name: &str) -> O
 fn installer_owns(location: Option<&str>, directory: &Path) -> bool {
     let Some(location) = location.map(str::trim).filter(|l| !l.is_empty()) else {
         return false;
-    };
-    let spelt = |path: &Path| {
-        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let text = path.to_string_lossy().replace('/', "\\");
-        let text = text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned();
-        text.trim_end_matches('\\').to_lowercase()
     };
     spelt(Path::new(location)) == spelt(directory)
 }
@@ -843,12 +897,12 @@ mod tests {
         let new = install.path().join(BETA).join("0.2.137-beta.2");
         assert!(new.join("ui").join("app.luau").is_file());
         assert!(old.is_dir(), "the running version's stays until the next launch");
-        remove_version_files(install.path(), Some("0.2.137-beta.2"));
+        remove_version_files(install.path(), &["0.2.137-beta.2"]);
         assert!(!old.exists());
         assert!(new.is_dir());
         let plain = tempfile::tempdir().unwrap();
         install_version_files(&plain.path().join("zeron.exe"), install.path()).unwrap();
-        remove_version_files(install.path(), None);
+        remove_version_files(install.path(), &[]);
         assert!(!install.path().join(BETA).exists());
     }
 
@@ -867,12 +921,12 @@ mod tests {
         install_version_files(&staged, install.path()).unwrap();
         let stable = version_files(install.path(), "0.2.139");
         assert!(files_complete(&stable));
-        remove_version_files(install.path(), Some("0.2.139"));
+        remove_version_files(install.path(), &["0.2.139"]);
         assert!(!beta.exists());
         assert!(stable.is_dir());
         let leftover = install.path().join(BETA).join(".0.2.138.removing-1");
         std::fs::create_dir_all(&leftover).unwrap();
-        remove_version_files(install.path(), Some("0.2.139"));
+        remove_version_files(install.path(), &["0.2.139"]);
         assert!(!leftover.exists());
     }
 
@@ -886,11 +940,54 @@ mod tests {
         let engine = running.join("engine").join("zeron.exe");
         std::fs::write(&engine, "").unwrap();
         let lock = NoDeleteHandle::open(&engine);
-        remove_version_files(install.path(), Some("0.2.139"));
+        remove_version_files(install.path(), &["0.2.139"]);
         assert!(running.join("ui").join("app.luau").is_file(), "its scripts stay");
         drop(lock);
-        remove_version_files(install.path(), Some("0.2.139"));
+        remove_version_files(install.path(), &["0.2.139"]);
         assert!(!running.exists());
+    }
+
+    #[test]
+    fn paths_compare_as_windows_spells_them() {
+        assert_eq!(spelling(Path::new(r"\\?\C:\Users\Me\Zeron\")), r"c:\users\me\zeron");
+        assert_eq!(spelling(Path::new(r"\\?\UNC\host\share\Zeron")), r"\\host\share\zeron");
+        assert_eq!(spelling(Path::new("C:/Zeron/beta")), r"c:\zeron\beta");
+        assert!(inside(r"c:\zeron\beta\0.2.140\engine\zeron.exe", r"c:\zeron\beta\0.2.140"));
+        assert!(inside(r"c:\zeron\zeron.exe.old", r"c:\zeron\zeron.exe.old"));
+        assert!(!inside(r"c:\zeron\beta\0.2.1400\engine\zeron.exe", r"c:\zeron\beta\0.2.140"));
+    }
+
+    #[test]
+    fn a_version_a_process_runs_from_is_kept() {
+        let install = tempfile::tempdir().unwrap();
+        let running = version_files(install.path(), "0.2.140");
+        let idle = version_files(install.path(), "0.2.14");
+        for files in [&running, &idle] {
+            std::fs::create_dir_all(files.join("engine")).unwrap();
+            std::fs::create_dir_all(files.join("ui")).unwrap();
+            std::fs::write(files.join("ui").join("app.luau"), "").unwrap();
+        }
+        let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let engine = running.join("engine").join("zeron.exe");
+        std::fs::copy(system.join("System32").join("PING.EXE"), &engine).unwrap();
+        let mut process = std::process::Command::new(&engine)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !process_runs_from(&running) {
+            assert!(std::time::Instant::now() < deadline, "the running process wasn't found");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!process_runs_from(&idle));
+
+        remove_version_files(install.path(), &[]);
+
+        let _ = process.kill();
+        let _ = process.wait();
+        assert!(running.join("ui").join("app.luau").is_file(), "a running version lost its files");
+        assert!(!idle.exists());
     }
 
     #[test]
