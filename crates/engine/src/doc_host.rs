@@ -1008,6 +1008,25 @@ impl ChatDocHandle {
         Ok(())
     }
 
+    pub(crate) fn note_engine(&self, id: &str, note: &str) -> Result<(), DocError> {
+        if self.doc.read_entries_shared()?.iter().any(|entry| entry.id == id) {
+            return Ok(());
+        }
+        self.doc.push_message(&SessionMessageEntry {
+            id: id.to_owned(),
+            role: MessageRole::Assistant,
+            parts: Vec::new(),
+            created_at: now_ms(),
+            device_id: self.device_id.clone(),
+            status: Some(MessageStatus::Complete),
+            continuation_of: None,
+            duration_ms: None,
+        })?;
+        self.doc.append_error_part(id, &format!("{id}-note"), note)?;
+        self.publish_messages();
+        Ok(())
+    }
+
     pub(crate) fn publish_messages(&self) {
         let _import = lock(&self.transcript_import);
         self.publish_messages_locked();
@@ -1163,6 +1182,20 @@ impl DocHost {
 
     fn sessions(&self) -> Option<SessionsEngine> {
         lock(&self.inner.sessions).clone()
+    }
+
+    pub(crate) fn post_notice(&self, chat_id: &str, id: &str, text: &str) -> Result<(), EngineError> {
+        if let Some(sessions) = self.sessions()
+            && sessions.turn_in_flight(chat_id)
+            && sessions.inject_event(chat_id, zeron_proto::AgentEvent::Error { message: text.to_owned() })
+        {
+            return Ok(());
+        }
+        if !self.is_host(chat_id) {
+            return Err(EngineError::Other(format!("this device doesn't host chat {chat_id}")));
+        }
+        self.open(chat_id)?.note_engine(id, text)?;
+        Ok(())
     }
 
     fn dispatch_guard(&self) -> Option<DispatchGuard> {

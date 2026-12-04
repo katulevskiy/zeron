@@ -53,6 +53,7 @@ pub mod keep_running;
 pub mod heap;
 pub mod managed;
 pub mod mcp_servers;
+pub mod memory_guard;
 mod hosted_models;
 mod model_catalogs;
 pub mod model_publish;
@@ -287,6 +288,7 @@ impl EngineCore {
         }
         doc_host.set_sessions(sessions.clone());
         sessions.follow_chat_deletions(workspace.watch_chats());
+        memory_guard::start(data_dir, &doc_host);
         let plugins = plugins::Plugins::new(data_dir, &device_id);
         plugins.set_workspace(workspace.clone());
         {

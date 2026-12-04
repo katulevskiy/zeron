@@ -2569,6 +2569,37 @@ fn forwardable(method: &str) -> bool {
     )
 }
 
+fn memory_guard(method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
+    let guard = crate::memory_guard::running()
+        .ok_or_else(|| RpcError::Failed("The memory guard isn't running on this engine.".into()))?;
+    if matches!(method, methods::SET_MEMORY_GUARD | methods::FORCE_STOP_MEMORY) && !zeron_rpc::caller().is_local() {
+        return Err(RpcError::Failed(format!("{method}: only this device's own window can do that")));
+    }
+    match method {
+        methods::GET_MEMORY_GUARD => RpcReply::value(&guard.status()),
+        methods::WATCH_MEMORY_GUARD => Ok(RpcReply::Stream(watch_stream(guard.watch()))),
+        methods::SET_MEMORY_GUARD => {
+            #[derive(Deserialize)]
+            struct Params {
+                mode: zeron_harness::process::memory_guard::Mode,
+            }
+            let p: Params = parse_params(params)?;
+            RpcReply::value(&guard.set_mode(p.mode).map_err(RpcError::Failed)?)
+        }
+        _ => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Params {
+                agent_pid: i32,
+                #[serde(default)]
+                whole_agent: bool,
+            }
+            let p: Params = parse_params(params)?;
+            RpcReply::value(&guard.force_stop(p.agent_pid, p.whole_agent).map_err(RpcError::Failed)?)
+        }
+    }
+}
+
 fn is_stream_method(method: &str) -> bool {
     if method == methods::OWN_VOICE_V2 {
         return true;
@@ -3324,6 +3355,10 @@ impl RpcService for EngineRpc {
         }
         match method {
             methods::ENGINE_INFO => RpcReply::value(&self.engine_info),
+            methods::GET_MEMORY_GUARD
+            | methods::SET_MEMORY_GUARD
+            | methods::WATCH_MEMORY_GUARD
+            | methods::FORCE_STOP_MEMORY => memory_guard(method, params),
             methods::LIST_CLOUD_BRANCHES => Box::pin(self.cloud_branches(params)).await,
             methods::ENGINE_READY => RpcReply::value(&serde_json::json!({ "ready": true })),
             methods::LIST_HARNESSES => {

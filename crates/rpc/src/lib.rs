@@ -97,6 +97,10 @@ pub mod methods {
     pub const STOP_ENGINE: &str = "StopEngine";
     pub const GET_BACKGROUND_SETTINGS: &str = "GetBackgroundSettings";
     pub const SET_BACKGROUND_SETTINGS: &str = "SetBackgroundSettings";
+    pub const GET_MEMORY_GUARD: &str = "GetMemoryGuard";
+    pub const SET_MEMORY_GUARD: &str = "SetMemoryGuard";
+    pub const WATCH_MEMORY_GUARD: &str = "WatchMemoryGuard";
+    pub const FORCE_STOP_MEMORY: &str = "ForceStopMemory";
     pub const QUIT_CHECK: &str = "QuitCheck";
     pub const APP_QUITTING: &str = "AppQuitting";
     pub const QUIESCE_FOR_SLEEP: &str = "QuiesceForSleep";
@@ -314,6 +318,8 @@ pub fn local_only(method: &str) -> bool {
             | methods::STEP_UP
             | methods::GET_BACKGROUND_SETTINGS
             | methods::SET_BACKGROUND_SETTINGS
+            | methods::SET_MEMORY_GUARD
+            | methods::FORCE_STOP_MEMORY
             | methods::QUIT_CHECK
             | methods::APP_QUITTING
             | methods::ADD_AGENT_API_KEY

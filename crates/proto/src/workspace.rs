@@ -17,6 +17,7 @@ pub mod capabilities {
     pub const ZGX_INTERFACE_V1: &str = "zgx-interface-v1";
     pub const UPDATE_ABILITY_V1: &str = "update-ability-v1";
     pub const ATTACHMENT_STORE_V1: &str = "attachment-store-v1";
+    pub const MEMORY_GUARD_V1: &str = "memory-guard-v1";
 
     pub const ASYNC_DELEGATION_V1: &str = "async-delegation-v1";
 
@@ -35,6 +36,7 @@ pub mod capabilities {
         ZGX_INTERFACE_V1,
         UPDATE_ABILITY_V1,
         ATTACHMENT_STORE_V1,
+        MEMORY_GUARD_V1,
         crate::voice::remote::CAPABILITY,
     ];
 
@@ -138,6 +140,7 @@ mod tests {
                     "zgx-interface-v1",
                     "update-ability-v1",
                     "attachment-store-v1",
+                    "memory-guard-v1",
                     "voice-client-media-v1"
                 ],
             })
