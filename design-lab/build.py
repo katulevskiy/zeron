@@ -137,6 +137,9 @@ serve("import", function(args)'''),
     patch(root, "tab/shell", [
         ('label = "Share link…"', 'label = "Save review copy…"'),
         ('for _, t in TOOLS do\n\t\t\tlocal name, key', 'require("./lab").actions(source, sel_ids, edit, acts)\n        for _, t in TOOLS do\n\t\t\tlocal name, key')])
+    import board_patch, pan_patch, comments_patch, live_patch, font_patch, speed_patch
+    for extension in (board_patch, pan_patch, comments_patch, live_patch, font_patch, speed_patch):
+        extension.integrate(root, patch)
     for path in root.rglob("*.luau"):
         if "pack" not in path.parts:
             text = path.read_text().replace("design-pure", "design-lab")
@@ -177,6 +180,8 @@ def manifest(root):
 
 
 def main():
+    import desktop
+    desktop.build()
     build = HERE / "build"
     p = argparse.ArgumentParser()
     p.add_argument("--vu", type=Path, default=build / "vu")

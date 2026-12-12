@@ -106,8 +106,11 @@ async function loop(input, output, deps = {}) {
   const provider = deps.provider === undefined ? loadImageProvider() : deps.provider;
   const idleMs = deps.idleMs == null ? 650 : deps.idleMs;
   const exchange = exchanger(input, output);
-  const poll = () => imagesOn(provider) ? {images:true} : {};
+  const live = deps.live || require("./live.cjs").createLive();
+  let warmUntil = 0;
+  const poll = () => imagesOn(provider) ? {images:true,live:true} : {live:true};
   let imaging = null;
+  try {
   let job = await exchange(poll());
   for (;;) {
     if (typeof job.ticket === "string" && job.kind === "image") {
@@ -120,13 +123,19 @@ async function loop(input, output, deps = {}) {
         .catch(() => {})
         .finally(() => { imaging = null; });
       job = await exchange(poll());
+    } else if (typeof job.ticket === "string" && job.kind === "live") {
+      const reply = await renderReply(job, live.frame);
+      warmUntil = Date.now() + 350;
+      await exchange(reply);
+      job = await exchange(poll());
     } else if (typeof job.ticket === "string") {
       job = await exchange(await renderReply(job, renderer));
     } else {
-      if (job.idle) await new Promise(r => setTimeout(r, idleMs));
+      if (job.idle) await new Promise(r => setTimeout(r, Date.now() < warmUntil ? 12 : idleMs));
       job = await exchange(poll());
     }
   }
+  } finally { await live.close(); }
 }
 
 async function main() {

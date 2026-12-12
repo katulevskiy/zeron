@@ -55,10 +55,10 @@ return function(ctx, panel)
     local section = ui.use_state("shader")
     local query, page, selected = ui.use_state(""), ui.use_state(1), ui.use_state("")
     local busy = ui.use_state(false)
-    local function create(row, index)
+    local function create(row, index, mask, values)
         if busy:peek() then return end
         busy:set(true)
-        ctx.service:call("library", {action="create", id=row.id, index=index}):after(function(d)
+        ctx.service:call("library", {action="create", id=row.id, index=index, text=mask, uniforms=values}):after(function(d)
             busy:set(false)
             if d.warnings and #d.warnings > 0 then ctx.zeron.toast(tostring(d.warnings[1])) end
             ctx.open(d.did, d.name, panel)
@@ -77,19 +77,19 @@ return function(ctx, panel)
         if row.picture then table.insert(nodes, preview(row, 280)) end
         if row.summary then table.insert(nodes, kit(row)) table.insert(nodes, ui.text {row.summary}) end
         if row.warning then table.insert(nodes, ui.text {"Preview · " .. row.warning, w_full=true, color="$text.tertiary"}) end
+        local text, time, uniforms = ui.use_state(""), ui.use_state(""), ui.use_state("")
         local actions = {}
         if row.kind == "kit" or row.count then
             table.insert(actions, button(if row.count and row.count>1 then "Open all scenes" else "Open copy",
                 function() create(row) end, true))
         end
-        if row.picture then table.insert(actions, button("Use image", function() create(row, 0) end, not row.count)) end
+        if row.picture then table.insert(actions, button(if row.kind == "shader" then "Use live fill" else "Use image", function() create(row, 0, text:peek(), uniforms:peek()) end, not row.count)) end
         table.insert(actions, button("Ask agent", function()
             ctx.zeron.compose("Use design_library with id '" .. row.id ..
                 "' as a visual reference. Read its local source and inspect its preview if present. Apply it to the active design. ")
         end))
         table.insert(nodes, ui.row {w_full=true, gap="$space.2", table.unpack(actions)})
         if row.kind == "shader" then
-            local text, time, uniforms = ui.use_state(""), ui.use_state(""), ui.use_state("")
             local function render(gif)
                 if busy:peek() then return end
                 busy:set(true)

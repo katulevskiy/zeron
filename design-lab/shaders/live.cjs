@@ -1,0 +1,301 @@
+'use strict';
+// Persistent headless WebGL renderer for live (continuously animated) shader previews.
+//
+// One headless Chromium page keeps the local Pen gallery open (lib/browser.cjs: every request
+// other than the gallery file is refused). Each frame() is a fresh WebGL draw at the requested
+// time, read back through a small 2D canvas and returned as base64 JPEG (PNG when the frame has
+// transparency, e.g. text masks). The shader is compiled only when the shader, preset, uniforms,
+// text or size change. The browser closes after idleMs without frames and relaunches on demand;
+// a crashed page, closed browser, lost WebGL context or stuck draw is torn down and retried once.
+//
+//   const live = createLive();
+//   const { ticket, base64 } = await live.frame({ ticket: 't1', id: 'aurora', time: 1.25 });
+//   await live.close();
+//
+// job = { ticket, id, time, preset?, uniforms?, text?, width?, height? }
+//   id        gallery shader id, e.g. 'aurora'
+//   time      seconds, 0..86400
+//   preset    1-based index of a named gallery preset (omit for the gallery default)
+//   uniforms  JSON string {"u_name": number | "#rrggbb[aa]" | [up to 4 numbers]}
+//   text      text for mask shaders (up to 64 printable characters, default "Aa")
+//   width/height  output size, default 384x216, at most 960x540
+// Nothing in a job is evaluated as code or used as a path.
+
+const os = require('os');
+const path = require('path');
+
+const DEFAULT_GALLERY = path.join(os.homedir(), 'Downloads', 'Pen Shader Gallery.html');
+const LIMITS = {
+  width: [16, 960], height: [16, 540], time: 86400, text: 64,
+  uniformsJson: 4096, uniformKeys: 48, preset: 256, ticket: 128, queue: 16,
+};
+const DEFAULTS = { width: 384, height: 216, text: 'Aa' };
+const BASE = { width: 768, height: 432 }; // the gallery's logical canvas
+const JPEG_QUALITY = 0.82;
+
+class LiveError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'LiveError';
+    this.stderr = message; // worker.cjs renderReply() reports err.stderr
+  }
+}
+const bad = (m) => { throw new LiveError(m); };
+
+function parseUniforms(json) {
+  if (json == null || json === '') return null;
+  if (typeof json !== 'string') bad('uniforms must be a JSON string');
+  if (json.length > LIMITS.uniformsJson) bad('uniforms too long');
+  let v;
+  try { v = JSON.parse(json); } catch { bad('uniforms is not valid JSON'); }
+  if (!v || typeof v !== 'object' || Array.isArray(v)) bad('uniforms must be a JSON object');
+  const keys = Object.keys(v);
+  if (keys.length > LIMITS.uniformKeys) bad('too many uniforms');
+  const out = {};
+  for (const k of keys.sort()) {
+    if (!/^u_\w{1,64}$/.test(k)) bad('bad uniform name');
+    const x = v[k];
+    const okNum = typeof x === 'number' && Number.isFinite(x) && Math.abs(x) <= 1e9;
+    const okHex = typeof x === 'string' && /^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(x);
+    const okVec = Array.isArray(x) && x.length >= 1 && x.length <= 4 && x.every((n) => typeof n === 'number' && Number.isFinite(n) && Math.abs(n) <= 1e9);
+    if (!okNum && !okHex && !okVec) bad(k + ' must be a number, "#rrggbb[aa]" or up to 4 numbers');
+    out[k] = x;
+  }
+  return keys.length ? out : null;
+}
+
+// Returns a normalized job or throws LiveError. Unknown keys are ignored.
+function validateJob(job) {
+  if (!job || typeof job !== 'object' || Array.isArray(job)) bad('job must be an object');
+  const ticket = job.ticket;
+  if (typeof ticket !== 'string' || !ticket || ticket.length > LIMITS.ticket) bad('invalid ticket');
+  const id = job.id;
+  if (typeof id !== 'string' || !/^[a-z0-9][a-z0-9-]{0,80}$/.test(id)) bad('invalid shader id');
+  const time = job.time == null ? 0 : job.time;
+  if (typeof time !== 'number' || !Number.isFinite(time) || time < 0 || time > LIMITS.time) bad('time must be 0..' + LIMITS.time + ' seconds');
+  let preset = null;
+  if (job.preset != null) {
+    if (!Number.isInteger(job.preset) || job.preset < 1 || job.preset > LIMITS.preset) bad('preset must be a 1-based whole number');
+    preset = job.preset;
+  }
+  const uniforms = parseUniforms(job.uniforms);
+  let text = DEFAULTS.text;
+  if (job.text != null && job.text !== '') {
+    if (typeof job.text !== 'string' || [...job.text].length > LIMITS.text || /[\u0000-\u001f\u007f-\u009f]/.test(job.text)) bad('text must be up to ' + LIMITS.text + ' printable characters');
+    if (job.text.trim()) text = job.text;
+  }
+  const size = (k) => {
+    const v = job[k] == null ? DEFAULTS[k] : job[k];
+    const [lo, hi] = LIMITS[k];
+    if (!Number.isInteger(v) || v < lo || v > hi) bad(k + ' must be ' + lo + '..' + hi);
+    return v;
+  };
+  const width = size('width'), height = size('height');
+  return { ticket, id, time, preset, uniforms, text, width, height };
+}
+
+// Canvas pixel ratio: at least the gallery's own 2x (pixel-unit effects such as grain depend on
+// it), more for outputs above 768x432 so there are about 2 source pixels per output pixel.
+function ratioFor(width, height) {
+  const need = 2 * Math.max(width / BASE.width, height / BASE.height);
+  return Math.min(3, Math.max(2, Math.ceil(need * 4) / 4));
+}
+
+// --- page functions (serialized by Playwright; only gallery globals and their arguments) ---
+
+function pagePrepare() {
+  // Stop the gallery's own animation loop from redrawing between our frames.
+  playing = false;
+  $('live').hidden = true;
+  return { lost: !gl || gl.isContextLost() };
+}
+
+function pageFrame({ t, outW, outH, png, quality }) {
+  if (!gl || gl.isContextLost()) return { lost: true };
+  if (!program) return { error: 'no shader program' };
+  const L = (window.__live ||= {});
+  if (!L.c) { L.c = document.createElement('canvas'); L.x = L.c.getContext('2d', { willReadFrequently: true }); }
+  time = t;
+  draw();
+  const glError = gl.getError();
+  if (gl.isContextLost()) return { lost: true };
+  if (L.c.width !== outW || L.c.height !== outH) { L.c.width = outW; L.c.height = outH; }
+  const x = L.x;
+  x.imageSmoothingEnabled = true;
+  x.imageSmoothingQuality = 'high';
+  const cw = cv.width, ch = cv.height, s = Math.max(outW / cw, outH / ch), sw = outW / s, sh = outH / s;
+  x.clearRect(0, 0, outW, outH);
+  x.drawImage(cv, (cw - sw) / 2, (ch - sh) / 2, sw, sh, 0, 0, outW, outH);
+  let alpha = !!png;
+  if (!alpha) {
+    const d = x.getImageData(0, 0, outW, outH).data;
+    for (let i = 3; i < d.length; i += 4) if (d[i] !== 255) { alpha = true; break; }
+  }
+  const url = alpha ? L.c.toDataURL('image/png') : L.c.toDataURL('image/jpeg', quality);
+  return { url, alpha, glError };
+}
+
+function pageContextLost() {
+  return !gl || gl.isContextLost();
+}
+
+function pageLoseContext() {
+  const ext = gl && gl.getExtension('WEBGL_lose_context');
+  if (ext) ext.loseContext();
+  return !!ext;
+}
+
+// --- renderer ---
+
+function withTimeout(promise, ms, what) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => { timer = setTimeout(() => reject(Object.assign(new Error(what + ' timed out'), { timeout: true })), ms); }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * createLive(options?) -> { frame(job), close() }
+ * options: gallery (default $PEN_SHADER_GALLERY or ~/Downloads/Pen Shader Gallery.html),
+ *   gpu ('auto' | 'gl' | 'swiftshader'), chromium, idleMs (15000), frameTimeoutMs (8000),
+ *   setupTimeoutMs (30000), launchTimeoutMs (120000), log (message => void).
+ */
+function createLive(options = {}) {
+  const gallery = path.resolve(options.gallery || process.env.PEN_SHADER_GALLERY || DEFAULT_GALLERY);
+  const idleMs = options.idleMs ?? 15000;
+  const frameTimeoutMs = options.frameTimeoutMs ?? 8000;
+  const setupTimeoutMs = options.setupTimeoutMs ?? 30000;
+  const launchTimeoutMs = options.launchTimeoutMs ?? 120000;
+  const log = options.log || (() => {});
+  const open = options.openGallery || require('./lib/browser.cjs').openGallery;
+  const driver = require('./lib/page-driver.cjs');
+
+  let session = null; // { g, ids, kinds, key, dead, opening }
+  let opening = null;
+  let idleTimer = null;
+  let chain = Promise.resolve();
+  let queued = 0;
+  let closed = false;
+  const stats = { launches: 0, recoveries: 0, setups: 0, frames: 0, disposals: 0 };
+
+  function armIdle() {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      if (queued === 0 && session) { stats.disposals++; log('live: idle, closing renderer'); dispose(); }
+    }, idleMs);
+    if (idleTimer.unref) idleTimer.unref();
+  }
+
+  function dispose() {
+    const s = session;
+    session = null;
+    if (s) { s.dead = true; return s.g.close(); }
+    return Promise.resolve();
+  }
+
+  async function ensure() {
+    if (session && !session.dead) return session;
+    if (session) await dispose();
+    if (!opening) {
+      opening = (async () => {
+        stats.launches++;
+        const g = await withTimeout(open({ gallery, gpu: options.gpu || 'auto', chromium: options.chromium, log }), launchTimeoutMs, 'renderer launch');
+        const s = { g, key: null, dead: false };
+        const kill = () => { s.dead = true; };
+        g.browser.on('disconnected', kill);
+        g.page.on('crash', kill);
+        g.page.on('close', kill);
+        try {
+          const list = await g.page.evaluate(driver.listShaders);
+          s.kinds = new Map(list.map((m) => [m.id, m]));
+          const p = await g.page.evaluate(pagePrepare);
+          if (p.lost) throw new Error('WebGL context unavailable');
+        } catch (e) { await g.close(); throw e; }
+        if (closed) { await g.close(); throw new LiveError('renderer closed'); }
+        return s;
+      })().finally(() => { opening = null; });
+    }
+    session = await opening;
+    return session;
+  }
+
+  async function renderOn(s, j) {
+    const meta = s.kinds.get(j.id);
+    if (!meta) bad('unknown shader id: ' + j.id);
+    if (j.preset != null && j.preset > meta.presets.length) bad('unknown preset ' + j.preset + ' for ' + j.id);
+    const usesText = meta.usesText;
+    const ratio = ratioFor(j.width, j.height);
+    const key = JSON.stringify([j.id, j.preset, j.uniforms, usesText ? j.text : null, ratio]);
+    const page = s.g.page;
+    if (s.key !== key) {
+      s.key = null;
+      stats.setups++;
+      const r = await withTimeout(page.evaluate(driver.setupShader, {
+        id: j.id, ratio, preset: j.preset, uniforms: j.uniforms,
+        text: usesText ? j.text : DEFAULTS.text, shape: 'Type', imageB64: null, imageHash: null,
+      }), setupTimeoutMs, 'shader setup');
+      if (r.error) {
+        // A context lost mid-setup surfaces as a compile error ("null"): restart instead.
+        if (await page.evaluate(pageContextLost)) throw Object.assign(new Error('WebGL context lost'), { recover: true });
+        if (/^(unknown|bad --uniforms)/.test(r.error)) bad(r.error.replace('bad --uniforms: ', 'bad uniforms: '));
+        bad('shader error: ' + String(r.error).trim().split('\n').slice(0, 4).join(' | ').slice(0, 300));
+      }
+      s.key = key;
+    }
+    const f = await withTimeout(page.evaluate(pageFrame, { t: j.time, outW: j.width, outH: j.height, png: meta.kind === 'Shape', quality: JPEG_QUALITY }), frameTimeoutMs, 'frame');
+    if (f.lost) throw Object.assign(new Error('WebGL context lost'), { recover: true });
+    if (f.error) throw Object.assign(new Error(f.error), { recover: true });
+    const comma = f.url.indexOf(',');
+    if (!f.url.startsWith('data:image/') || comma < 0) throw Object.assign(new Error('bad frame encoding'), { recover: true });
+    stats.frames++;
+    return { ticket: j.ticket, base64: f.url.slice(comma + 1) };
+  }
+
+  async function run(j) {
+    for (let attempt = 0; ; attempt++) {
+      let s;
+      try {
+        s = await ensure();
+        return await renderOn(s, j);
+      } catch (e) {
+        if (e instanceof LiveError || closed) throw e;
+        log('live: renderer failed (' + String(e && e.message || e).split('\n')[0] + ')' + (attempt ? '' : ', restarting'));
+        if (s && session === s) await dispose();
+        if (attempt >= 1) throw new LiveError('Could not render this shader');
+        stats.recoveries++;
+      }
+    }
+  }
+
+  function frame(job) {
+    let j;
+    try { j = validateJob(job); } catch (e) { return Promise.reject(e); }
+    if (closed) return Promise.reject(new LiveError('renderer closed'));
+    if (queued >= LIMITS.queue) return Promise.reject(new LiveError('renderer busy'));
+    queued++;
+    clearTimeout(idleTimer);
+    const result = chain.then(() => run(j)).finally(() => { queued--; if (!closed) armIdle(); });
+    chain = result.catch(() => {});
+    return result;
+  }
+
+  async function close() {
+    closed = true;
+    clearTimeout(idleTimer);
+    await chain;
+    if (opening) await opening.catch(() => {});
+    await dispose();
+  }
+
+  return {
+    frame,
+    close,
+    // Diagnostics and test hooks, not part of the worker contract.
+    stats: () => ({ ...stats, open: !!(session && !session.dead), queued }),
+    _session: () => session,
+    _loseContext: async () => session && session.g.page.evaluate(pageLoseContext),
+  };
+}
+
+module.exports = { createLive, validateJob, parseUniforms, ratioFor, LiveError, LIMITS };

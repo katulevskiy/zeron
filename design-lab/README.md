@@ -12,15 +12,36 @@ python3 design-lab/run.py
 
 Use **Review → Allow** for Design Lab in the new window. You can also find it in **Settings → Plugins**. The local combination has its own ID and no upstream signature. Check the requested permissions before allowing it. It has no plugin network grant.
 
-The launcher uses `~/.local/share/zeron-design-lab` for its own workspace, a local IPC port, a loopback-only edge URL and disabled Zeron error reporting. It leaves the usual Zeron profile alone. Close the lab before refreshing it with `python3 design-lab/run.py --refresh`. Use `--check` to inspect its configuration without launching anything. Keep the terminal open while using the app.
+The launcher uses `~/.local/share/zeron-design-lab` for its own workspace, a local IPC port, a loopback-only edge URL and disabled Zeron error reporting. It leaves the usual Zeron profile alone. Close the lab before refreshing it with `python3 design-lab/run.py --refresh`. Use `--check` to inspect its configuration without launching anything. Keep the terminal open while using the app. An explicit refresh backs up the previous plugin, revokes its old unsigned approval and asks you to review it again. It preserves Design Lab storage and other plugin decisions. Avoid the uninstall action, which erases plugin storage.
 
 ## Try the editor
 
-1. Choose **Designs → Library → Shaders → Aurora**. Open the example scenes as editable frames, use a preset as a picture, or render a PNG or looping GIF with a time and optional uniform values. The shader runs in a headless WebGL context. The canvas stores the result as an image. Render again to change its parameters.
+1. Choose **Designs → Library → Shaders → Aurora**. Open the example scenes as editable frames, choose **Use live fill**, or render a PNG or looping GIF. Live fills take an optional text mask and JSON uniforms. The time field applies to exports. A local WebGL worker streams frames to visible boards. Use the top-right pause control to freeze playback. The playback target is 24 fps with a lower rate during camera movement. Panning runs independently. Screenshots, prototype playback and unavailable workers use the stored poster. Generic image and shape inputs can differ from the original Pen scene.
 2. Open **Kits** and try a design system. Edit its layers, variables, components and variants in the canvas. **Objects** creates editable copies of 13 procedural examples. **Styles** contains style briefs and reference images. **Guides** searches local skills and supporting documents.
 3. Select a layer and press **Ctrl+P**. Search for a shader by name or choose **Fill from local image**. Try **Open in second window** to work on the same document alongside the panel.
 4. **Open** accepts `.pen`, scene arrays in `.pen.json`, SVG, `.zdesign` and `.zreview`. The palette exports Pen copies. Imported scripts remain inert. The converter keeps unsupported fields for round trips, flattens pages into one workspace and warns about approximations. Keep the source file. Pen copies may still refer to relative or local images. Use a review file to move the pictures with the design.
 5. For asynchronous review choose **Save review copy**. The reviewer opens the file, pins comments and saves a new review copy. In your original document use **Merge review comments**. This imports feedback without replacing your edits. Share the file yourself. It can contain design content, linked images and discussions.
+
+## Working beside an agent
+
+- Open the right panel and choose **Designs** or the palette icon to work beside an existing chat. The expand button hides the gallery or chat. Restore it with the same button. Hold the mouse wheel and drag to pan.
+- Select layers and type in the field below the board. **Add to chat** inserts the board ID, selection and request in that chat. From the standalone gallery, **Open in chat** opens New Chat with the draft and board. Check the draft, pick your model and send in Zeron. A chat elsewhere does not automatically receive your board.
+- Press **C** on the canvas or choose the comment bubble, then click a layer and type a revision. Enter saves the pin and queues it. Repeat to bundle notes. Open the pin count to remove a note from the draft without deleting its thread. Existing comments can be queued again from the Comments panel.
+- Pen imports retain path bounds, sizing fallbacks, text growth and themed aliases. Prompts and notes become editable cards. Embedded scripts and browser nodes have visual stand-ins. The importer never executes them.
+
+## Fonts
+
+The plugin reads installed families and fonts packaged at build time. To add Google Fonts, explicitly populate the local cache before assembly. This contacts Google for font files. No board, prompt or document is sent.
+
+```sh
+python3 -B design-lab/fonts/fetch.py --common
+# Or request specific families and weights
+python3 -B design-lab/fonts/fetch.py "Geist:400,600,800" "Geist Mono"
+python3 -B design-lab/build.py
+python3 design-lab/run.py --refresh
+```
+
+The default font budget is 10 MiB. Review the build summary for missing faces. Use `DESIGN_LAB_FONT_CACHE` to choose another cache. Font files remain local.
 
 ## Agents and images
 
@@ -52,6 +73,8 @@ python3 -B design-lab/build.py
 python3 design-lab/run.py --refresh
 ```
 
+Setup builds optimized binaries. A local Cargo path override under `build/` adds middle-button press and release to the pinned ZGX script host. The desktop overlay also lives under `build/`. Both are scoped to the lab.
+
 The builder verifies the pinned Git object by extracting that commit, checks every integration anchor, removes the original signature and network permission, and rejects packages above the engine limits. It writes `design-lab/build/design-lab/`. The RPC layer keeps plugin approval and verified snapshots. You need the branch's engine, CLI and desktop host together.
 
 ## Tests
@@ -64,6 +87,11 @@ luau design-lab/tests/review_test.luau
 luau design-lab/tests/svg_test.luau
 luau design-lab/tests/window_test.luau -a "$(cat design-lab/overlay/tab/dev.luau)"
 python3 -B design-lab/search_index.py --selftest
+python3 -B -m unittest discover -s design-lab/tests -p '*_test.py'
+python3 -B design-lab/tests/motion_patch_test.py
+luau design-lab/tests/pins_test.luau
+luau design-lab/tests/speed_test.luau -a "$(cat design-lab/overlay/tab/speed.luau)"
+python3 -B design-lab/tests/speed_bench.py --rounds 3
 node --test design-lab/shaders/tests/*.test.cjs
 cargo test -p zeron-engine --lib plugins::
 DESIGN_LAB_PLUGIN="$PWD/design-lab/build/design-lab" cargo test -p zeron-engine --lib design_lab_tests -- --ignored --test-threads=1

@@ -99,7 +99,15 @@ check(#d.children == 11, "roots of both pages: " .. #d.children)
 check(d.children[1].pen.page == "p1" and d.children[2].pen.page == "p2", "page kept per root")
 
 -- tokens: alias resolved per theme, invalid name renamed
-check(d.tokens.accent and d.tokens.accent.value == "#FF0000", "alias resolved in the default theme")
+do
+	-- an alias to a themed variable keeps every mode, not only the default one
+	local acc = d.tokens.accent and d.tokens.accent.value
+	local by = {}
+	for _, c in (if type(acc) == "table" then acc else {}) do
+		by[tostring(c.theme and c.theme.mode)] = c.value
+	end
+	check(by.light == "#FF0000" and by.dark == "#880000", "alias resolved per mode")
+end
 check(d.tokens["Brand-Color"] ~= nil and d.tokens["Brand Color"] == nil, "variable renamed to a name Vu refers to")
 local bar = find(d.children, "bar")
 check(bar.fill == "$Brand-Color", "references follow the rename")

@@ -26,6 +26,17 @@
 -- node inside as `<id>-in`; overrides of it are keyed through that id.
 -- Warnings are strings, one per kind ("… (12x: id, id, …)").
 --
+-- Drawn as Pen draws it: a path without a viewBox gets its geometry's
+-- tight bounds; `fill_container(N)` outside a layout (a root, an absolute
+-- node, a Component on a board) and `fit_content(N)` with nothing to fit
+-- take N, and an Instance in a layout of such a Component fills again; a
+-- text sized without a textGrowth grows ("auto"); an alias to a variable
+-- that changes with modes keeps one value per mode. Notes and prompts are
+-- cards with their text, which stays editable and goes back to Pen;
+-- scripts, browsers and other nodes Vu has no form for are labelled frames
+-- of their size (their file, inputs, address). All of it is Vu-only: the
+-- export writes the original keys back while Vu still has those values.
+--
 -- opts (fromPen):
 --   asset(url) -> string?         remaps an image fill's url
 --   shader(name, shader) -> url?  a still image to show for a shader fill
@@ -470,6 +481,279 @@ local function stroke_out(s: any, form: string, into: any)
 	end
 end
 
+-- ── path bounds ─────────────────────────────────────────────────────────
+
+-- The tight bounds of an SVG path (Pen maps them onto the node's box when
+-- it has no viewBox; Vu draws a path without one at its own coordinates).
+-- nil when the geometry has no points or doesn't parse.
+local function path_bounds(d: string): (number?, number?, number?, number?)
+	local i, n = 1, #d
+	local x0, y0, x1, y1 = math.huge, math.huge, -math.huge, -math.huge
+	local function add(x: number, y: number)
+		if x < x0 then x0 = x end
+		if x > x1 then x1 = x end
+		if y < y0 then y0 = y end
+		if y > y1 then y1 = y end
+	end
+	local function skip()
+		local _, e = string.find(d, "^[%s,]*", i)
+		i = (e :: number) + 1
+	end
+	local function num(): number?
+		skip()
+		local s, e = string.find(d, "^[%+%-]?%d*%.?%d+[eE][%+%-]?%d+", i)
+		if not s then
+			s, e = string.find(d, "^[%+%-]?%d*%.?%d+", i)
+		end
+		if not s then
+			s, e = string.find(d, "^[%+%-]?%d+%.", i)
+		end
+		if not s then
+			return nil
+		end
+		i = (e :: number) + 1
+		return tonumber(string.sub(d, s, e))
+	end
+	local function flag(): boolean?
+		skip()
+		local c = string.sub(d, i, i)
+		if c == "0" or c == "1" then
+			i += 1
+			return c == "1"
+		end
+		return nil
+	end
+	-- extremes of one axis of a cubic / quadratic segment
+	local function cubic(p0: number, p1: number, p2: number, p3: number, out: { number })
+		local a, b, c = (p1 - p0) - 2 * (p2 - p1) + (p3 - p2), 2 * ((p2 - p1) - (p1 - p0)), p1 - p0
+		local ts = {}
+		if math.abs(a) < 1e-12 then
+			if math.abs(b) > 1e-12 then
+				table.insert(ts, -c / b)
+			end
+		else
+			local disc = b * b - 4 * a * c
+			if disc >= 0 then
+				local r = math.sqrt(disc)
+				table.insert(ts, (-b + r) / (2 * a))
+				table.insert(ts, (-b - r) / (2 * a))
+			end
+		end
+		for _, t in ts do
+			if t > 0 and t < 1 then
+				local u = 1 - t
+				table.insert(out, u * u * u * p0 + 3 * u * u * t * p1 + 3 * u * t * t * p2 + t * t * t * p3)
+			end
+		end
+	end
+	local function curve(xs: { number }, ys: { number })
+		local ex, ey = {}, {}
+		if #xs == 4 then
+			cubic(xs[1], xs[2], xs[3], xs[4], ex)
+			cubic(ys[1], ys[2], ys[3], ys[4], ey)
+		else
+			-- a quadratic as the cubic it is
+			local function lift(p0, p1, p2)
+				return { p0, p0 + 2 / 3 * (p1 - p0), p2 + 2 / 3 * (p1 - p2), p2 }
+			end
+			local cx, cy = lift(xs[1], xs[2], xs[3]), lift(ys[1], ys[2], ys[3])
+			cubic(cx[1], cx[2], cx[3], cx[4], ex)
+			cubic(cy[1], cy[2], cy[3], cy[4], ey)
+		end
+		add(xs[#xs], ys[#ys])
+		-- an extreme on one axis with the other at its end points' range
+		for _, x in ex do
+			add(x, ys[#ys])
+		end
+		for _, y in ey do
+			add(xs[#xs], y)
+		end
+	end
+	local function arc(ax: number, ay: number, rx: number, ry: number, phi: number, large: boolean, sweep: boolean, bx: number, by: number)
+		rx, ry = math.abs(rx), math.abs(ry)
+		if rx == 0 or ry == 0 or (ax == bx and ay == by) then
+			add(bx, by)
+			return
+		end
+		local p = math.rad(phi)
+		local co, si = math.cos(p), math.sin(p)
+		local dx, dy = (ax - bx) / 2, (ay - by) / 2
+		local xp, yp = co * dx + si * dy, -si * dx + co * dy
+		local lam = xp * xp / (rx * rx) + yp * yp / (ry * ry)
+		if lam > 1 then
+			local s = math.sqrt(lam)
+			rx, ry = rx * s, ry * s
+		end
+		local den = rx * rx * yp * yp + ry * ry * xp * xp
+		local k = if den > 0 then math.sqrt(math.max(0, (rx * rx * ry * ry - den) / den)) else 0
+		if large == sweep then
+			k = -k
+		end
+		local cxp, cyp = k * rx * yp / ry, -k * ry * xp / rx
+		local cx, cy = co * cxp - si * cyp + (ax + bx) / 2, si * cxp + co * cyp + (ay + by) / 2
+		local function ang(ux, uy, vx, vy)
+			return math.atan2(ux * vy - uy * vx, ux * vx + uy * vy)
+		end
+		local ux, uy = (xp - cxp) / rx, (yp - cyp) / ry
+		local t1 = ang(1, 0, ux, uy)
+		local dt = ang(ux, uy, (-xp - cxp) / rx, (-yp - cyp) / ry)
+		if not sweep and dt > 0 then
+			dt -= 2 * math.pi
+		elseif sweep and dt < 0 then
+			dt += 2 * math.pi
+		end
+		for s = 1, 48 do
+			local t = t1 + dt * s / 48
+			local ex, ey = rx * math.cos(t), ry * math.sin(t)
+			add(co * ex - si * ey + cx, si * ex + co * ey + cy)
+		end
+	end
+	local cx, cy, sx, sy = 0, 0, 0, 0
+	local qx, qy, kx, ky = 0, 0, 0, 0 -- last quadratic / cubic control
+	local cmd: string? = nil
+	local last = ""
+	local count = 0
+	while count < 200000 do
+		count += 1
+		skip()
+		if i > n then
+			break
+		end
+		local ch = string.sub(d, i, i)
+		if string.find(ch, "^%a") then
+			cmd = ch
+			i += 1
+			if ch == "Z" or ch == "z" then
+				cx, cy = sx, sy
+				last = "Z"
+				continue
+			end
+		elseif cmd == nil or cmd == "Z" or cmd == "z" then
+			return nil
+		end
+		local c = cmd :: string
+		local up = string.upper(c)
+		local rel = c ~= up
+		local ox, oy = if rel then cx else 0, if rel then cy else 0
+		if up == "M" or up == "L" or up == "T" then
+			local x, y = num(), num()
+			if x == nil or y == nil then
+				return nil
+			end
+			x, y = (x :: number) + ox, (y :: number) + oy
+			if up == "T" then
+				local px, py = cx, cy
+				if last == "Q" or last == "T" then
+					px, py = 2 * cx - qx, 2 * cy - qy
+				end
+				curve({ cx, px, x }, { cy, py, y })
+				qx, qy = px, py
+			else
+				add(x, y)
+			end
+			cx, cy = x, y
+			if up == "M" then
+				sx, sy = x, y
+				cmd = if rel then "l" else "L"
+			end
+			last = up
+		elseif up == "H" or up == "V" then
+			local v = num()
+			if v == nil then
+				return nil
+			end
+			if up == "H" then
+				cx = (v :: number) + ox
+			else
+				cy = (v :: number) + oy
+			end
+			add(cx, cy)
+			last = up
+		elseif up == "C" or up == "S" then
+			local a, b, e, f
+			if up == "C" then
+				a, b = num(), num()
+				if a == nil or b == nil then
+					return nil
+				end
+				a, b = (a :: number) + ox, (b :: number) + oy
+			else
+				a, b = cx, cy
+				if last == "C" or last == "S" then
+					a, b = 2 * cx - kx, 2 * cy - ky
+				end
+			end
+			local c2x, c2y = num(), num()
+			e, f = num(), num()
+			if c2x == nil or c2y == nil or e == nil or f == nil then
+				return nil
+			end
+			c2x, c2y, e, f = (c2x :: number) + ox, (c2y :: number) + oy, (e :: number) + ox, (f :: number) + oy
+			curve({ cx, a, c2x, e }, { cy, b, c2y, f })
+			kx, ky = c2x, c2y
+			cx, cy = e, f
+			last = up
+		elseif up == "Q" then
+			local a, b, e, f = num(), num(), num(), num()
+			if a == nil or b == nil or e == nil or f == nil then
+				return nil
+			end
+			a, b, e, f = (a :: number) + ox, (b :: number) + oy, (e :: number) + ox, (f :: number) + oy
+			curve({ cx, a, e }, { cy, b, f })
+			qx, qy = a, b
+			cx, cy = e, f
+			last = "Q"
+		elseif up == "A" then
+			local rx, ry, rot = num(), num(), num()
+			local large, sweep = flag(), flag()
+			local e, f = num(), num()
+			if rx == nil or ry == nil or rot == nil or large == nil or sweep == nil or e == nil or f == nil then
+				return nil
+			end
+			e, f = (e :: number) + ox, (f :: number) + oy
+			arc(cx, cy, rx :: number, ry :: number, rot :: number, large :: boolean, sweep :: boolean, e, f)
+			cx, cy = e, f
+			last = "A"
+		else
+			return nil
+		end
+		if last ~= "M" and count == 1 then
+			return nil
+		end
+	end
+	if x0 == math.huge then
+		return nil
+	end
+	return x0, y0, x1, y1
+end
+M.path_bounds = path_bounds
+
+local function round6(v: number): number
+	return math.floor(v * 1e6 + 0.5) / 1e6
+end
+
+-- The viewBox Pen gives a path without one: its geometry's tight bounds
+-- (a flat side is centred in the box).
+local function tight_view_box(geometry: any): { number }?
+	if type(geometry) ~= "string" or #geometry > 200000 then
+		return nil
+	end
+	local x0, y0, x1, y1 = path_bounds(geometry)
+	if x0 == nil then
+		return nil
+	end
+	local w, h = (x1 :: number) - x0, (y1 :: number) - (y0 :: number)
+	local x, y = x0 :: number, y0 :: number
+	if w <= 1e-9 then
+		x, w = x - 0.5, 1
+	end
+	if h <= 1e-9 then
+		y, h = y - 0.5, 1
+	end
+	return { round6(x), round6(y), round6(w), round6(h) }
+end
+M.tight_view_box = tight_view_box
+
 -- ── fromPen ─────────────────────────────────────────────────────────────
 
 local function sizing_in(v: any): (any, boolean)
@@ -480,6 +764,18 @@ local function sizing_in(v: any): (any, boolean)
 		end
 	end
 	return v, false
+end
+
+-- The size in a sizing's parentheses ("fill_container(640)" -> 640).
+local function fallback_of(v: any): number?
+	if type(v) ~= "string" then
+		return nil
+	end
+	local n = tonumber(string.match(v, "^[%a_]+%s*%(%s*([%d%.]+)%s*%)$"))
+	if n and n >= 0 and n == n then
+		return n
+	end
+	return nil
 end
 
 local function is_zdesign(doc: any): boolean
@@ -590,7 +886,7 @@ local function print_of(n: any): string
 end
 
 -- Ids for every node (pages' children too), first come first kept.
-function Imp:assign(nodes: any, path: string)
+function Imp:assign(nodes: any, path: string, parent: any?)
 	for i, n in list(nodes) do
 		if type(n) == "table" then
 			local p = path .. "." .. (i - 1)
@@ -609,15 +905,86 @@ function Imp:assign(nodes: any, path: string)
 			end
 			self.used[vid] = true
 			self.vid[n] = vid
+			self.parent_of[n] = parent or false
 			if valid_id(id) and self.by_id[id] == nil then
 				self.by_id[id] = n
 			end
 			if id ~= vid and type(id) == "string" then
 				self.pen_of[vid] = id
 			end
-			self:assign(n.children, p)
+			self:assign(n.children, p, n)
 		end
 	end
+end
+
+-- Whether a Pen node lays its children out (Pen's frames and variants do
+-- unless `layout` is "none"; a ref with children as its Component's root).
+function Imp:lays_out(p: any): boolean
+	if type(p) ~= "table" then
+		return false
+	end
+	local t, layout = p.type, p.layout
+	if t == "ref" then
+		local e, base = self:eff(p)
+		t, layout = base, e.layout
+	end
+	return (t == "frame" or t == "variants") and layout ~= "none"
+end
+
+-- Whether a Pen node is placed by its parent's layout: false for a root or
+-- an absolute node, nil when it isn't known (inside a ref's overrides).
+function Imp:flows(n: any): boolean?
+	local p = self.parent_of[n]
+	if p == nil then
+		return nil
+	end
+	local lp = n.layoutPosition
+	if lp == nil and n.type == "ref" then
+		lp = (self:eff(n)).layoutPosition
+	end
+	if lp == "absolute" or p == false then
+		return false
+	end
+	return self:lays_out(p)
+end
+
+-- Whether a node has a child fit_content counts on axis `k` (shown, in
+-- the layout, not filling).
+function Imp:counts(n: any, k: string, depth: number?): boolean
+	depth = depth or 0
+	if type(n) ~= "table" or (depth :: number) > 16 then
+		return false
+	end
+	if n.type == "ref" and n.children == nil then
+		return self:counts(self:target(n), k, (depth :: number) + 1)
+	end
+	for _, c in list(n.children) do
+		if type(c) == "table" and c.enabled ~= false and c.layoutPosition ~= "absolute" then
+			local raw = c[k]
+			if raw == nil and c.type == "ref" then
+				raw = (self:eff(c))[k]
+			end
+			if not (type(raw) == "string" and string.sub(raw, 1, 14) == "fill_container") then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+-- A Pen size as Vu draws it at a place: the fallback in parentheses where
+-- Pen uses it (fill_container outside a layout, fit_content with nothing to
+-- fit), else the sizing without it. `flow`/`kids` nil: not known.
+local function sized(raw: any, flow: boolean?, kids: boolean?): any
+	local v, lossy = sizing_in(raw)
+	if not lossy then
+		return v
+	end
+	local fb = fallback_of(raw)
+	if fb ~= nil and ((v == "fill_container" and flow == false) or (v == "fit_content" and kids == false)) then
+		return fb
+	end
+	return v
 end
 
 -- Whether a reusable Pen node needs a frame around it to be a Vu Component.
@@ -845,8 +1212,9 @@ end
 
 -- Keys of a node or an override, as Vu's (in place on `out`). `base`: the
 -- Pen props the override's target has. Returns stroke/icon/size originals
--- to keep when `node` (a whole node, not an override).
-function Imp:props(out: any, base: any?, node: boolean, id: any)
+-- to keep when `node` (a whole node, not an override). `src`: the Pen node
+-- `out` was made from, for sizes that depend on where it is.
+function Imp:props(out: any, base: any?, node: boolean, id: any, src: any?)
 	-- metadata.vu: what Vu had there
 	local md = out.metadata
 	if type(md) == "table" and type(md.vu) == "table" then
@@ -890,9 +1258,27 @@ function Imp:props(out: any, base: any?, node: boolean, id: any)
 		local orig = out[k]
 		local v, lossy = sizing_in(orig)
 		if lossy then
+			if src ~= nil then
+				local flow = self:flows(src)
+				local kids = nil
+				if v == "fit_content" then
+					kids = self:counts(src, k)
+				end
+				v = sized(orig, flow, kids)
+			end
 			out[k] = v
 			if node then
 				self:keep(out, k, v, { [k] = orig })
+			end
+		end
+	end
+	-- a path without a viewBox: Pen fits its geometry's bounds to the box
+	if type(out.geometry) == "string" and out.viewBox == nil and (node or (base and base.viewBox == nil and base.geometry ~= nil)) and (not node or out.type == "path") then
+		local vb = tight_view_box(out.geometry)
+		if vb then
+			out.viewBox = vb
+			if node then
+				self:keep(out, "viewBox", vb, {})
 			end
 		end
 	end
@@ -994,7 +1380,12 @@ function Imp:node(n: any, path: string, vset: any?, detached: boolean?): any
 	if n.id ~= vid and n.id ~= nil then
 		self:stash(out).id = n.id
 	end
-	self:props(out, nil, true, vid)
+	self:props(out, nil, true, vid, n)
+	-- Pen sizes a text only with a textGrowth: without one it grows to fit
+	if t == "text" and n.textGrowth == nil and (n.width ~= nil or n.height ~= nil) then
+		out.textGrowth = "auto"
+		self:keep(out, "textGrowth", "auto", {})
+	end
 	-- reusable: true, or a variants member's axis values
 	if type(n.reusable) == "table" then
 		out.reusable = true
@@ -1110,13 +1501,22 @@ function Imp:wrapped(n: any, vid: string, path: string, vset: any?): any
 			inner[k] = nil
 		end
 	end
-	-- a filling Component fills through its frame
+	-- a filling Component fills through its frame (outside a layout, its
+	-- frame takes Pen's fallback size)
 	local p = self:eff(n)
+	local flow = self:flows(n)
 	for _, k in { "width", "height" } do
 		local v = sizing_in(p[k])
 		if type(v) == "string" and string.sub(v, 1, 14) == "fill_container" then
-			w[k] = "fill_container"
-			inner[k] = "fill_container"
+			local at = sized(p[k], flow, nil)
+			w[k] = at
+			if type(at) == "number" then
+				st.fb = st.fb or {}
+				st.fb[k] = at
+			end
+			if inner[k] ~= nil or type(at) ~= "number" then
+				inner[k] = "fill_container"
+			end
 		end
 	end
 	return w
@@ -1153,7 +1553,7 @@ function Imp:instance(n: any, vid: string, path: string, detached: boolean?): an
 			own[k] = copy(v)
 		end
 	end
-	self:props(own, base_props, true, vid)
+	self:props(own, base_props, true, vid, n)
 	local tchain = if tgt then self:chain(tgt) else {}
 	local desc = {}
 	local dstash = {}
@@ -1183,6 +1583,24 @@ function Imp:instance(n: any, vid: string, path: string, detached: boolean?): an
 			end
 		end
 		desc[table.concat(tchain, "/")] = routed
+	end
+	-- a size the Instance takes from its Component: Pen's applies at the
+	-- Instance's place (the fallback outside a layout, filling inside one)
+	if tgt then
+		local flow, tflow = self:flows(n), self:flows(tgt)
+		for _, k in { "width", "height" } do
+			local braw = base_props[k]
+			if own[k] == nil and flow ~= nil and fallback_of(braw) ~= nil then
+				local fit = sizing_in(braw) == "fit_content" and #tchain == 0
+				local want = sized(braw, flow, if fit then self:counts(n, k) else nil)
+				local has = sized(braw, tflow, if fit then self:counts(tgt, k) else nil)
+				if want ~= has then
+					out[k] = want
+					st.keep = st.keep or {}
+					st.keep[k] = { w = want, p = {} }
+				end
+			end
+		end
 	end
 	-- descendants
 	local src = n.descendants
@@ -1299,6 +1717,7 @@ function Imp:inline(n: any, vid: string, path: string, vset: any?, detached: boo
 	merged.children = n.children
 	merged.reusable = n.reusable
 	self.vid[merged] = vid
+	self.parent_of[merged] = self.parent_of[n]
 	local out = self:node(merged, path, vset, detached)
 	if out == nil then
 		return nil
@@ -1318,8 +1737,57 @@ function Imp:inline(n: any, vid: string, path: string, vset: any?, detached: boo
 	return out
 end
 
--- A node Vu has no form for (note, script, browser, prompt, …): a frame of
--- its size, the node kept whole for Pen.
+-- A node Vu has no form for (note, prompt, script, browser, …): a frame of
+-- its size drawn with native layers that say what it is, the node kept
+-- whole for Pen. A note's and a prompt's text stay editable and go back to
+-- Pen; the rest is only shown. Nothing is fetched or run.
+local MONO = "Geist Mono"
+
+function Imp:made(path: string, key: string, t: any): any
+	local id = self:gen(path .. "/" .. key)
+	self.used[id] = true
+	t.id = id
+	t.name = t.name or key
+	return t
+end
+
+function Imp:caption(path: string, key: string, content: string, extra: any?): any
+	local t: any = { type = "text", content = content, fontSize = 12, fill = "#6B7280", textGrowth = "fixed-width", width = "fill_container" }
+	for k, v in (extra or {}) do
+		t[k] = v
+	end
+	return self:made(path, key, t)
+end
+
+-- A row with an icon and a label.
+function Imp:heading(path: string, icon: string, label: string, color: string, extra: { any }?): any
+	local kids = {
+		self:made(path, "icon", { type = "icon", icon = icon, width = 14, height = 14, fill = color }),
+		self:made(path, "label", { type = "text", content = label, fontSize = 12, fontWeight = "600", fill = color }),
+	}
+	for _, k in (extra or {}) do
+		table.insert(kids, k)
+	end
+	return self:made(path, "header", { type = "frame", layout = "horizontal", gap = 6, alignItems = "center", width = "fill_container", children = kids })
+end
+
+local function short(v: any, max: number): string
+	local s = if type(v) == "string" then v else (if v == nil then "" else tostring(v))
+	s = string.gsub(s, "[%c]", " ")
+	if utf8.len(s) and (utf8.len(s) :: number) > max then
+		local cut = utf8.offset(s, max)
+		s = string.sub(s, 1, (cut or (max + 1)) - 1) .. "…"
+	end
+	return s
+end
+
+local function host_of(url: any): string
+	if type(url) ~= "string" or url == "" then
+		return "No address"
+	end
+	return string.match(url, "^%a[%w+.-]*://([^/?#]+)") or short(url, 60)
+end
+
 function Imp:placeholder(n: any, vid: string, path: string): any
 	local t = n.type
 	local out: any = { id = vid, type = "frame", name = n.name or t, layout = "none" }
@@ -1328,7 +1796,7 @@ function Imp:placeholder(n: any, vid: string, path: string): any
 			out[k] = copy(n[k])
 		end
 	end
-	self:props(out, nil, true, vid)
+	self:props(out, nil, true, vid, n)
 	local keep = copy(n)
 	keep.id = nil
 	local st = self:stash(out)
@@ -1336,22 +1804,94 @@ function Imp:placeholder(n: any, vid: string, path: string): any
 	if n.id ~= vid and n.id ~= nil then
 		st.id = n.id
 	end
+	local p = path
 	if t == "note" then
 		out.fill = if type(n.color) == "string" then n.color else "#FEE484"
 		out.layout = "vertical"
 		out.padding = 12
-		local tid = self:gen(path .. "/text")
+		out.cornerRadius = out.cornerRadius or 4
+		out.clip = if out.clip == nil then true else out.clip
+		local tid = self:gen(p .. "/text")
 		self.used[tid] = true
-		out.children = { { id = tid, type = "text", name = "content", content = if type(n.content) == "string" then n.content else "", fill = "#000000", textGrowth = "fixed-width", width = "fill_container" } }
-		self.W.add("note", "note drawn as a colored frame with its text", vid)
+		out.children = { { id = tid, type = "text", name = "content", content = if type(n.content) == "string" then n.content else "", fill = "#1F2937", fontSize = 14, lineHeight = 1.4, textGrowth = "fixed-width", width = "fill_container" } }
+		self.W.add("note", "note drawn as a colored frame with its text (editable, written back)", vid)
+	elseif t == "prompt" then
+		-- an AI prompt Pen runs on request: shown as a card with its text,
+		-- which can be edited and goes back to Pen; never sent anywhere
+		out.fill = "#FFFFFF"
+		out.cornerRadius = out.cornerRadius or 12
+		out.stroke = out.stroke or { fill = "#8B5CF6", thickness = 1, align = "inside" }
+		out.layout, out.padding, out.gap = "vertical", 16, 10
+		out.clip = if out.clip == nil then true else out.clip
+		local extra = {}
+		if type(n.model) == "string" and n.model ~= "" then
+			table.insert(extra, self:made(p, "model", { type = "text", content = n.model, fontSize = 12, fill = "#6B7280" }))
+		end
+		out.children = {
+			self:heading(p, "lucide:bot", "Prompt", "#7C3AED", extra),
+			self:made(p, "content", { type = "text", content = if type(n.content) == "string" then n.content else "", fontSize = 14, lineHeight = 1.5, fill = "#111827", textGrowth = "fixed-width", width = "fill_container" }),
+		}
+		self.W.add("prompt", "prompt shown as a card with its text (editable, written back; not run)", vid)
 	elseif t == "script" then
 		local img = call(self.opts.script, n.scriptUri, copy(n))
+		out.cornerRadius = out.cornerRadius or 8
+		out.clip = if out.clip == nil then true else out.clip
 		if img then
 			out.fill = { type = "image", url = img, mode = "cover" }
+		else
+			out.fill = "#F8FAFC"
+			out.stroke = out.stroke or { fill = "#94A3B8", thickness = 1, align = "inside", dashPattern = { 4, 4 } }
+			out.layout, out.padding, out.gap = "vertical", 12, 6
+			local kids = { self:heading(p, "lucide:file-code", "Script", "#475569") }
+			table.insert(kids, self:caption(p, "uri", if type(n.scriptUri) == "string" and n.scriptUri ~= "" then short(n.scriptUri, 120) else "No script file", { fontFamily = MONO, fill = "#334155" }))
+			if type(n.inputs) == "table" then
+				local keys = sorted_keys(n.inputs)
+				for i, k in keys do
+					if i > 8 then
+						table.insert(kids, self:caption(p, "more", `{#keys - 8} more inputs`, { fontSize = 11 }))
+						break
+					end
+					table.insert(kids, self:caption(p, "input" .. i, short(k, 40) .. ": " .. short(n.inputs[k], 80), { fontFamily = MONO, fontSize = 11 }))
+				end
+			end
+			table.insert(kids, self:caption(p, "status", "Not run", { fontSize = 11, fill = "#94A3B8" }))
+			out.children = kids
 		end
 		self.W.add("script", "script node kept inert (not run)", vid)
+	elseif t == "browser" then
+		-- a live web page in Pen: its address, never loaded
+		out.fill = "#FFFFFF"
+		out.cornerRadius = out.cornerRadius or 8
+		out.clip = true
+		out.stroke = out.stroke or { fill = "#D1D5DB", thickness = 1, align = "inside" }
+		out.layout = "vertical"
+		local dots = {}
+		for i, c in { "#F87171", "#FBBF24", "#34D399" } do
+			table.insert(dots, self:made(p, "dot" .. i, { type = "ellipse", width = 8, height = 8, fill = c }))
+		end
+		table.insert(dots, self:caption(p, "url", if type(n.url) == "string" and n.url ~= "" then short(n.url, 200) else "No address", { fontSize = 11 }))
+		local bar = self:made(p, "bar", { type = "frame", layout = "horizontal", gap = 6, alignItems = "center", padding = { 0, 12 }, width = "fill_container", height = 32, fill = "#F3F4F6", children = dots })
+		local body = {
+			self:made(p, "globe", { type = "icon", icon = "lucide:globe", width = 24, height = 24, fill = "#9CA3AF" }),
+			self:made(p, "host", { type = "text", content = host_of(n.url), fontSize = 14, fontWeight = "600", fill = "#374151" }),
+		}
+		if type(n.deviceId) == "string" then
+			table.insert(body, self:made(p, "device", { type = "text", content = short(n.deviceId, 60), fontSize = 12, fill = "#6B7280" }))
+		end
+		table.insert(body, self:made(p, "status", { type = "text", content = "Live page not loaded", fontSize = 12, fill = "#9CA3AF" }))
+		out.children = { bar, self:made(p, "page", { type = "frame", layout = "vertical", gap = 6, alignItems = "center", justifyContent = "center", width = "fill_container", height = "fill_container", children = body }) }
+		self.W.add("browser", "browser node shown with its address (the page isn't loaded)", vid)
 	else
-		self.W.add("type:" .. t, `"{t}" node kept for Pen as an empty frame`, vid)
+		out.fill = out.fill or "#F9FAFB"
+		out.stroke = out.stroke or { fill = "#9CA3AF", thickness = 1, align = "inside", dashPattern = { 4, 4 } }
+		out.layout, out.padding, out.gap = "vertical", 8, 4
+		out.cornerRadius = out.cornerRadius or 6
+		local kids = { self:made(p, "kind", { type = "text", content = short(t, 40), fontSize = 12, fontWeight = "600", fill = "#4B5563" }) }
+		if type(n.content) == "string" and n.content ~= "" then
+			table.insert(kids, self:caption(p, "content", short(n.content, 400)))
+		end
+		out.children = kids
+		self.W.add("type:" .. t, `"{t}" node kept for Pen, shown as a labelled frame`, vid)
 	end
 	return out
 end
@@ -1426,6 +1966,33 @@ function Imp:tokens(vars: any, themes: any): (any, any, any)
 		end
 		return v
 	end
+	-- the mode axes a variable's value depends on, through its aliases
+	local function axes_of(start: string): { [string]: boolean }
+		local out, seen = {}, {}
+		local function go(nm: string, depth: number)
+			if depth > 16 or seen[nm] then
+				return
+			end
+			seen[nm] = true
+			local def = vars[nm]
+			if type(def) ~= "table" then
+				return
+			end
+			local cands = if type(def.value) == "table" then def.value else { { value = def.value } }
+			for _, c in cands do
+				if type(c) == "table" then
+					for a in (if type(c.theme) == "table" then c.theme else {}) do
+						out[a] = true
+					end
+					if type(c.value) == "string" and string.sub(c.value, 1, 1) == "$" then
+						go(string.sub(c.value, 2), depth + 1)
+					end
+				end
+			end
+		end
+		go(start, 0)
+		return out
+	end
 	local out, kept = {}, {}
 	for _, name in sorted_keys(vars) do
 		local def = vars[name]
@@ -1436,30 +2003,85 @@ function Imp:tokens(vars: any, themes: any): (any, any, any)
 		else
 			local tok = { type = def.type }
 			local function one(value: any, theme: any): any
-				if type(value) == "string" and string.sub(value, 1, 1) == "$" then
-					local th = table.clone(default)
-					for k, x in theme do
+				local th = table.clone(default)
+				for k, x in theme do
+					th[k] = x
+				end
+				local r = read(string.sub(value, 2), th, 1)
+				if r ~= nil and not (type(r) == "string" and string.sub(r, 1, 1) == "$") then
+					return r
+				end
+				self.W.add("var-alias", "a variable refers to one that can't be resolved", name)
+				return copy(value)
+			end
+			-- A value as Vu's candidates: an alias whose target changes with
+			-- modes this value doesn't fix gets one candidate per mode.
+			local function expand(value: any, theme: any): { any }
+				if not (type(value) == "string" and string.sub(value, 1, 1) == "$") then
+					return { { value = copy(value), theme = theme } }
+				end
+				local axes = {}
+				for a in axes_of(string.sub(value, 2)) do
+					if theme[a] == nil and type(themes) == "table" and type(themes[a]) == "table" and themes[a][1] ~= nil then
+						table.insert(axes, a)
+					end
+				end
+				table.sort(axes)
+				local combos = { {} }
+				for _, a in axes do
+					local grown = {}
+					for _, c in combos do
+						for _, v in themes[a] do
+							local cc = table.clone(c)
+							cc[a] = v
+							table.insert(grown, cc)
+						end
+					end
+					combos = grown
+					if #combos > 64 then
+						self.W.add("var-modes", "an alias depends on too many modes; resolved in the default ones", name)
+						combos = { {} }
+						break
+					end
+				end
+				local out = {}
+				local first, same = nil, true
+				for i, c in combos do
+					local th = table.clone(theme)
+					for k, x in c do
 						th[k] = x
 					end
-					local r = read(string.sub(value, 2), th, 1)
-					if r ~= nil and not (type(r) == "string" and string.sub(r, 1, 1) == "$") then
-						return r
+					local r = one(value, th)
+					if i == 1 then
+						first = r
+					elseif not equal(first, r) then
+						same = false
 					end
-					self.W.add("var-alias", "a variable refers to one that can't be resolved", name)
+					table.insert(out, { value = r, theme = th })
 				end
-				return copy(value)
+				if same then
+					return { { value = first, theme = theme } }
+				end
+				return out
 			end
 			if type(def.value) == "table" then
 				local vals = {}
 				for _, c in def.value do
 					if type(c) == "table" then
 						local th = if type(c.theme) == "table" then copy(c.theme) else {}
-						table.insert(vals, { value = one(c.value, th), theme = th })
+						for _, e in expand(c.value, th) do
+							table.insert(vals, e)
+						end
 					end
 				end
 				tok.value = vals
 			else
-				tok.value = one(def.value, {})
+				local e = expand(def.value, {})
+				if #e == 1 and empty(e[1].theme) then
+					tok.value = e[1].value
+				else
+					tok.value = e
+				end
 			end
 			out[vname] = tok
 			local norm = copy(tok)
@@ -1520,7 +2142,7 @@ function M.fromPen(doc: any, opts: any?): (any?, { string })
 		d.version = d.version or "1.0"
 		return d, {}
 	end
-	local self = setmetatable({ opts = opts, W = W, used = {}, vid = {}, by_id = {}, pen_of = {}, inner = {}, inner_ids = {}, sets = {}, renames = {} }, Imp)
+	local self = setmetatable({ opts = opts, W = W, used = {}, vid = {}, by_id = {}, pen_of = {}, parent_of = {}, inner = {}, inner_ids = {}, sets = {}, renames = {} }, Imp)
 	local form, roots, pages, all = "classic", nil, nil, nil
 	local stash: any = {}
 	if is_list(doc) then
@@ -1976,7 +2598,8 @@ function Exp:unwrap(vn: any, st: any, ptype: string?): any
 		p.placeholder = true
 	end
 	for _, k in { "width", "height" } do
-		if type(vn[k]) == "number" then
+		-- (a fallback size the frame took stays the inner node's sizing)
+		if type(vn[k]) == "number" and not (type(st.fb) == "table" and st.fb[k] == vn[k]) then
 			p[k] = vn[k]
 		end
 	end
@@ -2007,15 +2630,45 @@ function Exp:unplace(vn: any, st: any): any
 	elseif p.layoutPosition == "absolute" then
 		p.layoutPosition = nil
 	end
+	-- the text drawn for a note or a prompt, as edited
+	local function named(name: string): any
+		local hit = nil
+		local function go(l, depth)
+			for _, c in list(l) do
+				if hit == nil and type(c) == "table" and depth < 4 then
+					if c.type == "text" and c.name == name and type(c.content) == "string" then
+						hit = c
+					end
+					go(c.children, depth + 1)
+				end
+			end
+		end
+		go(vn.children, 0)
+		return hit
+	end
 	if p.type == "note" then
 		local fill = vn.fill
 		if type(fill) == "string" and fill ~= (p.color or "#FEE484") then
 			p.color = fill
 		end
-		for _, c in list(vn.children) do
-			if type(c) == "table" and c.type == "text" and type(c.content) == "string" then
-				p.content = c.content
+		local c = named("content")
+		if c == nil then
+			for _, k in list(vn.children) do
+				if type(k) == "table" and k.type == "text" and type(k.content) == "string" then
+					c = k
+				end
 			end
+		end
+		if c and (c.content ~= "" or type(p.content) == "string") then
+			p.content = c.content
+		end
+	elseif p.type == "prompt" then
+		local c, m = named("content"), named("model")
+		if c and (c.content ~= "" or type(p.content) == "string") then
+			p.content = c.content
+		end
+		if m and m.content ~= "" and type(p.model) == "string" then
+			p.model = m.content
 		end
 	end
 	return p

@@ -8,6 +8,7 @@
 -- A prompt is handed only to the worker; status replies carry the ticket and
 -- a state, never the prompt or anything else from the job.
 return function(z, serve, lookup, accept)
+    local nextFrame, complete = require("./stream")(z, serve, lookup)
     local current, serial = nil, 0
     local image = nil         -- the job queued or generating, if any
     local jobs = {}           -- ticket -> job, until collected or expired
@@ -26,10 +27,15 @@ return function(z, serve, lookup, accept)
             image.taken, image.taken_at = true, os.time()
             return image.request
         end
+        if type(args) == "table" and args.live then
+            local req = nextFrame()
+            if req then return req end
+        end
         return {idle=true}
     end, true)
     serve("render_result", function(args)
         worker.seen = os.time()
+        if complete(args) then return {accepted=true} end
         if current and args.ticket == current.request.ticket and current.taken then
             current.reply = args
             return {accepted=true}

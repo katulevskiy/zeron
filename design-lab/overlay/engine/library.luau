@@ -22,10 +22,17 @@ local function entry(id)
     return assert(index[id], "Unknown library item: " .. tostring(id))
 end
 
-function M.material(id)
+function M.material(id, opts)
     local row = entry(id)
     assert(row.picture, "No rendered preview for " .. id)
-    return require("../material")(row)
+    local fill = require("../material")(row)
+    if row.kind == "shader" and type(opts) == "table" then
+        assert(not opts.uniforms or type(opts.uniforms) == "table", "Expected a uniform table")
+        fill.pen.shader.uniforms = opts.uniforms
+        fill.pen.liveText = opts.text
+        require("./live_key")(id, fill.pen, true)
+    end
+    return fill
 end
 
 function M.bind(d)
@@ -170,7 +177,14 @@ function M.install(z, serve, emit, held)
                 end
                 doc = scenes
             elseif row.picture then
-                doc = {{type="frame", name=row.title, width=960, height=540, fill=M.material(row.id)}}
+                local u = args.uniforms
+                if u == "" then u = nil end
+                if type(u) == "string" then
+                    assert(#u <= 4096 and u:match("^%s*{"), "Use a JSON object for uniforms")
+                    u = z.json.decode(u)
+                end
+                local fill = M.material(row.id, {text=args.text, uniforms=u})
+                doc = {{type="frame", name=row.title, width=960, height=540, fill=fill}}
             else
                 error("This is a reference. Use read.")
             end

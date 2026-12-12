@@ -15,6 +15,8 @@ import argparse
 import errno
 import fcntl
 import hashlib
+import json
+import tempfile
 import os
 import shutil
 import signal
@@ -157,14 +159,41 @@ def engine_holder(profile):
         os.close(fd)
 
 
-def install_plugin(src, profile, refresh=False):
-    """Copy the build into the profile once; replace it only on --refresh.
+def request_fresh_review(profile):
+    """Revoke only a prior allow for this unsigned lab on explicit refresh.
 
-    The previous copy is kept under plugin-backups/, outside the watched plugins folder.
-    Approvals live in the engine's own records and are never written here: a refreshed
-    copy that differs from what the person allowed shows as changed until allowed again.
-    Returns one of "installed", "refreshed", "current", "stale".
+    Replacing an unsigned build with the old allow in place puts it in the
+    engine's Changed state. Its only action is uninstall, which erases boards.
+    No grant is made here. The user reviews the new build in Zeron.
     """
+    path = profile / "plugins" / ".state.json"
+    if not path.exists():
+        return
+    if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
+        raise LabError("Expected local lab plugin state.")
+
+    def unique(pairs):
+        if len(dict(pairs)) != len(pairs):
+            raise LabError("Ambiguous lab plugin state.")
+        return dict(pairs)
+
+    data = json.loads(path.read_bytes(), object_pairs_hook=unique)
+    decisions = data.get("decisions", {})
+    old = decisions.get(PLUGIN_ID, {})
+    if old.get("allowed") is not True or old.get("off") or old.get("author_key") is not None:
+        return
+    del decisions[PLUGIN_ID]
+    with tempfile.NamedTemporaryFile(dir=profile, delete=False) as f:
+        f.write(json.dumps(data, ensure_ascii=False, allow_nan=False).encode())
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, path)
+    say("Review the refreshed Design Lab in Zeron to allow this build.")
+
+
+def install_plugin(src, profile, refresh=False):
+    """On --refresh, keep the old plugin outside the watched folder and
+    require fresh review. Never uninstall the plugin or delete its storage."""
     dest = profile / "plugins" / PLUGIN_ID
     exists = dest.exists() or dest.is_symlink()
     if exists and not refresh:
@@ -178,6 +207,8 @@ def install_plugin(src, profile, refresh=False):
         backups.mkdir(mode=0o700, exist_ok=True)
         os.rename(dest, backups / f"{PLUGIN_ID}-{stamp}")
     os.rename(staging, dest)
+    if refresh:
+        request_fresh_review(profile)
     return "refreshed" if exists else "installed"
 
 
@@ -216,7 +247,7 @@ def lab_env(base, profile, bins, ipc_port, callback_port):
         ZERON_CALLBACK_PORT=str(callback_port),
         ZERON_EDGE_URL=LOOPBACK_EDGE,
         ZERON_BIN=str(bins["zeron"]),
-        ZERON_ZGX_UI=str(ROOT / "apps/zgx/ui"),
+        ZERON_ZGX_UI=str(BUILD / "ui"),
         ZERON_DESIGN_LAB_WINDOWS="1",
         ZERON_ZGX_ENGINE_PORT=str(ipc_port),
         ZERON_ZGX_ENGINE_DATA=str(profile),
@@ -415,6 +446,8 @@ def supervise(bins, make_env, profile, worker):
         # ZGX persists drafts, panels and plugin UI trust separately from the
         # engine. Scope those files too, without moving model caches or tooling.
         gui_env = dict(env, XDG_DATA_HOME=str(profile / "desktop"))
+        # Leave the optional UI design linter available for development.
+        gui_env.setdefault("ZGX_DESIGN_LINT", "off")
         window = spawn([bins["zeron-zgx"], "main"], gui_env, gui_cwd if gui_cwd.is_dir() else ROOT)
         say("profile", profile, "port", env["ZERON_IPC_PORT"])
         last = object()
