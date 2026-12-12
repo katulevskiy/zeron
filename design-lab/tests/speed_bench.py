@@ -48,12 +48,15 @@ def edit(root, edits, undo):
 
 def variant(build, dest, want_speed):
     shutil.copytree(build / "tab", dest / "tab")
+    # The harness imports Draw and Model. It measures the work-in-progress
+    # scan directly, independent of which canvas paints the frame marks.
+    edits = {name: speed_patch.EDITS[name] for name in ("tab/draw", "tab/model")}
     has = speeded(build)
     if want_speed and not has:
         shutil.copy(LAB / "overlay/tab/speed.luau", dest / "tab/speed.luau")
-        edit(dest, speed_patch.EDITS, undo=False)
+        edit(dest, edits, undo=False)
     elif has and not want_speed:
-        edit(dest, speed_patch.EDITS, undo=True)
+        edit(dest, edits, undo=True)
     for f in (dest / "tab").glob("*.luau"):
         f.write_text(PRELUDE + f.read_text())
 
