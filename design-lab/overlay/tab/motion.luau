@@ -127,7 +127,7 @@ local function info(root: any): any
 	if got then
 		return got
 	end
-	local set, list = {}, {}
+	local set, list, bounds = {}, {}, {}
 	local x0, y0, x1, y1 = math.huge, math.huge, -math.huge, -math.huge
 	local sources = {}
     for at, it in (type(root) == "table" and root.nodes) or {} do
@@ -137,6 +137,18 @@ local function info(root: any): any
                 sources[p.live],captures[p.live] = src,src
             end
 			local id = p.live
+            -- A tall screen often spans several viewports. Keep each use
+            -- separate so two copies cannot fill the gap between them.
+            if type(id) == "string" then
+                local boxes = bounds[id] or {}
+                bounds[id] = boxes
+                local b = it.box
+                if it.xf or not b or not b.w or not b.h then
+                    boxes.unknown = true
+                else
+                    table.insert(boxes, { b.x, b.y, b.x+b.w, b.y+b.h })
+                end
+            end
 			if type(id) == "string" and not set[id] then
 				set[id] = true
 				table.insert(list, id)
@@ -150,6 +162,7 @@ local function info(root: any): any
 	end
 	got = { set = set, list = list, box = if x0 <= x1 then { x0, y0, x1, y1 } else nil }
 	got.sources = sources
+    got.bounds = bounds
 	infos[root] = got
 	return got
 end
@@ -189,8 +202,7 @@ end
 
 -- Whether a root's bounds meet a board's view (board points; the view maps
 -- board → screen as x * zoom + v.x).
-local function in_view(cv: any, inf: any): boolean
-	local b = inf.box
+local function in_view(cv: any, b: any): boolean
 	local v, s = peek(cv.view), peek(cv.size)
 	if not b or not readable(v) or not readable(s) then
 		return false
@@ -207,6 +219,18 @@ local function in_view(cv: any, inf: any): boolean
 	return sx1 >= -m and sy1 >= -m and sx0 <= sw + m and sy0 <= sh + m
 end
 
+local function visible(cv: any, inf: any, id: string): boolean
+    if cv.gpu and cv.gpu[id] then return false end
+    local boxes = inf.bounds[id]
+    -- The drawn position can differ from the stored box during a preview.
+    local moving = cv.gpu and cv.gpu.moving
+    if boxes.unknown or moving == true or (moving and moving[id]) then return in_view(cv, inf.box) end
+    for _, box in boxes do
+        if in_view(cv, box) then return true end
+    end
+    return false
+end
+
 local function roots_of(cv: any): { any }
 	local ok, list = pcall(function(): any
 		return cv.roots:peek()
@@ -220,9 +244,9 @@ local function shown(): { string }
 	for _, cv in canvases do
 		for _, r in roots_of(cv) do
 			local inf = info(r)
-			if #inf.list > 0 and in_view(cv, inf) then
+			if #inf.list > 0 then
 				for _, id in inf.list do
-					if not seen[id] and not (cv.gpu and cv.gpu[id]) then
+					if not seen[id] and visible(cv, inf, id) then
 						seen[id] = true
 						table.insert(ids, id)
 					end
@@ -246,7 +270,7 @@ local function bump(s: any)
 			local shown_items = if items then peek(items) else nil
 			for i, r in list do
 				local inf = info(r)
-				if inf.set[id] and readable(shown_items) and shown_items[i] ~= nil and in_view(cv, inf) then
+				if inf.set[id] and readable(shown_items) and shown_items[i] ~= nil and visible(cv, inf, id) then
 					bumps += 1
 					local ok, why = pcall(function()
 						items:set_key({ i, "motion" }, bumps)
@@ -363,14 +387,17 @@ end
 
 -- Leave time for pointer-driven frames. Keep the same shader clock while
 -- moving, but decode fewer textures until input settles.
+local poke: () -> ()
 local movingUntil = 0
 function M.interact()
-	if loop_on and next(streams) then
-		movingUntil = now() + 100
+	if loop_on then
+        -- A pan may bring a dormant stream into view. Coalesce input
+        -- bursts and wake it without waiting for the 400 ms idle poll.
+        local t = now()
+        if t >= movingUntil and wake_at and wake_at > t+100 then poke() end
+        movingUntil = t + 100
 	end
 end
-
-local poke: () -> ()
 
 local function request(s: any, interval: number, t: number)
 	local U = the_ui()

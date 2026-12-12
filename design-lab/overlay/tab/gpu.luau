@@ -62,9 +62,9 @@ local function compile(key, name, preset, values)
 			return literal(spec.fields[k], uniforms[k] or base[k])
 		end)
 		if available[name] ~= "Procedural" then
-			return ui.layer_shader(code, { fps = 120 })
+			return ui.layer_shader(code)
 		end
-		return ui.shader(code, { fps = 120 })
+		return ui.shader(code)
 	end)
 	if ok then
 		count += 1
@@ -203,11 +203,16 @@ local function intersection(b, c)
 	return { x = x, y = y, w = math.min(b.x + b.w, c.x + c.w) - x, h = math.min(b.y + b.h, c.y + c.h) - y }
 end
 
-local function plan(list, cache, ready, speed)
+-- Each boundary splits the retained display list. A track gets a group
+-- containing its artwork AND its shader planes, in their original order.
+local function plan(list, cache, ready, speed, tracks)
 	local effects, ranges, active, skipped = {}, {}, {}, {}
+	local paints, groups = 0, 0
+	local streamed, moving = {}, {}
 	for _, root in list do
 		local parents = {}
-		local range = { first = #effects, slots = {} }
+		local group
+		local range = { root = root, first = #effects, slots = {}, before = {}, after = {}, moving = {} }
 		ranges[root.id] = range
 		for i, it in root.nodes or {} do
 			local up = parents[it.p]
@@ -215,8 +220,28 @@ local function plan(list, cache, ready, speed)
 			local clip = up and up.clip
 			local hidden = it.hidden or (up and up.hidden)
 			local b = it.box
+			if tracks and tracks[it.id] and not hidden then
+				-- A nested pose or transformed ancestor needs the precise
+				-- affine stack in the editor's original drawing path.
+				if group or groups >= 4 or it.xf or (up and up.complex) then
+					return
+				end
+				group = { first = #effects + 1, start = it.id, box = b, clip = clip, last = i + (it.n or 0) }
+				groups += 1
+				table.insert(effects, group)
+				clip = nil
+			end
+			range.moving[i] = group
+			range.before[i] = #effects
 			if (it.n or 0) > 0 then
-				parents[it.id] = { op = op, hidden = hidden, clip = if it.clip then intersection(b, clip) else clip }
+				local shape = it.shape
+				local shapedClip = it.clip and shape and (shape.k == "ellipse" or (shape.r and (shape.r[1] or 0) > 0))
+				parents[it.id] = {
+					op = op,
+					hidden = hidden,
+					complex = it.xf or shapedClip or (up and up.complex),
+					clip = if it.clip then intersection(b, clip) else clip,
+				}
 			end
 			for j, p in it.fill or {} do
 				if not p.live then
@@ -229,7 +254,7 @@ local function plan(list, cache, ready, speed)
 					and not it.xf
 					and area.w > 0
 					and area.h > 0
-					and #effects < 8
+					and paints < 8
 					and j == #it.fill
 					and (not p.gif or speed == 1)
 				then
@@ -237,6 +262,10 @@ local function plan(list, cache, ready, speed)
 				end
 				if not e then
 					skipped[p.live] = true
+					streamed[#effects] = true
+					if group then
+						moving[p.live] = true
+					end
 					continue
 				end
 				active[p.live] = true
@@ -246,8 +275,18 @@ local function plan(list, cache, ready, speed)
 					then math.min(b.w, b.h) / 2
 					elseif shape and shape.r then shape.r[1] or 0
 					else 0
+				paints += 1
 				table.insert(effects, e)
 				range.slots[i] = #effects
+			end
+			range.after[i] = #effects
+			if group and group.last == i then
+				range.groupPass = range.groupPass or {}
+				for at = group.first, #effects do
+					range.groupPass[at] = true
+				end
+				table.insert(effects, { stop = true })
+				group = nil
 			end
 		end
 		range.last = #effects
@@ -255,7 +294,7 @@ local function plan(list, cache, ready, speed)
 	for id in skipped do
 		active[id] = nil
 	end
-	return effects, ranges, active
+	return effects, ranges, active, streamed, moving
 end
 
 -- Preserve ancestor clip and opacity stack across a break in paint order.
@@ -268,12 +307,21 @@ local function segment(root, range, pass)
 		return root
 	end
 	local part = table.clone(root)
-	local slot = range.first
+	local moving = range.moving
 	part.nodes = {}
 	for i, it in root.nodes do
 		local cut = range.slots[i]
+		local slot = range.before[i]
+		local last = range.after[i + (it.n or 0)]
+		-- Paint a parent's outline after all its descendants, even if
+		-- the final child is a transformed group.
+		if moving[i] ~= moving[i + (it.n or 0)] then
+			last += 1
+		end
 		local out = it
-		if cut or slot ~= pass or (it.stroke and it.n) then
+		if pass < slot or pass > last then
+			out = { id = it.id, hidden = true, n = it.n, box = it.box }
+		elseif cut or slot ~= pass or (it.stroke and it.n) then
 			out = table.clone(it)
 			if cut or slot ~= pass then
 				out.fill, out.text, out.icon = nil, nil, nil
@@ -286,30 +334,98 @@ local function segment(root, range, pass)
 			if slot ~= pass then
 				out.fx = nil
 			end
-			local last = cut or slot
-			if it.stroke and it.n then
-				for at, num in range.slots do
-					if at <= i + it.n then
-						last = math.max(last, num)
-					end
-				end
-			end
 			if last ~= pass then
 				out.stroke = nil
 			end
-		end
-		if cut then
-			slot = cut
+			-- The outer clip stays fixed as the group moves.
+			if not moving[i] and range.groupPass and range.groupPass[pass] then
+				out.clip = nil
+			end
 		end
 		part.nodes[i] = out
 	end
 	return part
 end
 
+-- ZGX applies transform properties after layout. Keep the original canvas
+-- coordinates and compensate for an origin at the viewport's top left.
+local function container()
+	return { absolute = true, left = 0, top = 0, w_full = true, h_full = true, pointer_events = "none" }
+end
+
+local function animated(group, children, view, position)
+	local doc = Timeline.session.doc
+	local b = group.box
+	local time, v, pose, x, y
+	local function sample()
+		local t, camera = position:get(), view:get()
+		if t ~= time or camera ~= v then
+			time, v = t, camera
+			pose = Timeline.pose(doc, group.start, t) or Timeline.REST
+			local zoom = if v then v.zoom else 1
+			local cx = (if v then v.x else 0) + zoom * (b.x + b.w / 2)
+			local cy = (if v then v.y else 0) + zoom * (b.y + b.h / 2)
+			local a = math.rad(pose.rotate)
+			local cs, sn = math.cos(a) * pose.scale, math.sin(a) * pose.scale
+			x = pose.x * zoom + cx * (1 - cs) + cy * sn
+			y = pose.y * zoom + cy * (1 - cs) - cx * sn
+		end
+		return pose
+	end
+	children.origin = { 0, 0 }
+	children.x = function()
+		sample()
+		return x
+	end
+	children.y = function()
+		sample()
+		return y
+	end
+	children.rotate = function()
+		return sample().rotate
+	end
+	children.scale = function()
+		return sample().scale
+	end
+	children.opacity = function()
+		return sample().opacity
+	end
+	local c = group.clip
+	if not c then
+		return ui.div(children)
+	end
+	local function coord(k, n)
+		return function()
+			local camera = view:get()
+			if not camera then
+				return 0
+			end
+			return (if k then camera[k] else 0) + n * camera.zoom
+		end
+	end
+	local left, top = coord("x", c.x), coord("y", c.y)
+	children.left = function()
+		return -left()
+	end
+	children.top = function()
+		return -top()
+	end
+	return ui.div({
+		absolute = true,
+		left = left,
+		top = top,
+		w = coord(nil, math.max(c.w, 0)),
+		h = coord(nil, math.max(c.h, 0)),
+		overflow = "hidden",
+		pointer_events = "none",
+		ui.div(children),
+	})
+end
+
 function G.board(spec, roots, native, did)
 	local cache = { n = 0, alive = true }
 	local ready = ui.use_state(0)
-	local timeline = ui.state("design-lab.timeline.active", false)
+	local timeline, revision, position = Timeline.signals()
 	local st = ui.use_state(Motion.playing)
 	local sp = ui.use_state(Motion.speed)
 	Motion.watch(st, sp)
@@ -328,7 +444,8 @@ function G.board(spec, roots, native, did)
 	end)
 	local function key()
 		local list = roots:get()
-		if not Motion.has_live(list) or timeline:get() == did then
+		local editing = timeline:get() == did
+		if not editing and not Motion.has_live(list) then
 			return "plain"
 		end
 		-- A drag can move a subtree, hide it or resize its clip. Use the
@@ -338,37 +455,86 @@ function G.board(spec, roots, native, did)
 				return "plain"
 			end
 		end
-		return tostring(roots.rev) .. "/" .. ready:get() .. "/" .. tostring(st:get()) .. "/" .. sp:get()
+		return (if editing then tostring(revision:get()) else "-")
+			.. "/"
+			.. tostring(roots.rev)
+			.. "/"
+			.. ready:get()
+			.. "/"
+			.. tostring(st:get())
+			.. "/"
+			.. sp:get()
 	end
 	return ui.presence(key, function(tag)
 		table.clear(native)
 		if tag == "plain" then
+			native.moving = true
 			return ui.canvas(spec)
 		end
 		local speed = if st:peek() then sp:peek() else 0
-		local effects, ranges, active = plan(roots:peek(), cache, ready, speed)
-		if #effects == 0 then
+		local editing = timeline:peek() == did
+		local doc = editing and Timeline.session.doc
+		local snapshot = roots:peek()
+		local effects, ranges, active, streamed, moving = plan(snapshot, cache, ready, speed, doc and doc.tracks)
+		native.moving = if not effects then editing else moving
+		if not effects or #effects == 0 then
 			return ui.canvas(spec)
 		end
+		-- On mixed boards only passes containing a streamed fill
+		-- should follow per-frame updates to roots.items. Large documents
+		-- keep per-root draws to stay inside the script's per-call limit.
+		local size = 0
+		for _, r in snapshot do
+			size += #(r.nodes or {})
+		end
 		local elapsed = Motion.elapsed()
-		local kids = { absolute = true, left = 0, top = 0, w_full = true, h_full = true, pointer_events = "none" }
+		local kids = container()
+		local stack, group = kids, nil
+		native.retained = editing
 		for pass = 0, #effects do
-			if pass > 0 then
-				table.insert(kids, element(effects[pass], spec.view, speed, elapsed))
+			local e = effects[pass]
+			if e then
+				if e.start then
+					group, stack = e, container()
+				elseif e.stop then
+					table.insert(kids, animated(group, stack, spec.view, position))
+					group, stack = nil, kids
+				else
+					table.insert(stack, element(e, spec.view, speed, elapsed))
+				end
 			end
 			local layer = table.clone(spec)
 			layer.id = spec.id .. "-part-" .. pass
 			layer.pointer_events = "none"
+			-- Do not clone the scene again each time a streamed fill
+			-- changes. The presence key invalidates parts on root edits.
+			local parts = {}
 			layer.draw_item = function(c, item)
 				local root = roots:full(item)
-				if root then
-					local part = segment(root, ranges[root.id], pass)
-					if part then
-						Motion.board(Timeline.drawer(did), c, part, item.live or false)
+				if not root or (ranges[root.id] and ranges[root.id].root ~= root) then
+					return
+				end
+				local part = parts[root]
+				if part == nil then
+					part = segment(root, ranges[root.id], pass) or false
+					parts[root] = part
+				end
+				if part then
+					Motion.board(Draw.draw_root, c, part, false)
+				end
+			end
+			if next(streamed) and not streamed[pass] and size <= 1600 then
+				layer.each, layer.draw_item = nil, nil
+				layer.draw = function(c)
+					for _, root in snapshot do
+						local part = segment(root, ranges[root.id], pass)
+						if part then
+							Motion.board(Draw.draw_root, c, part, false)
+						end
 					end
 				end
 			end
-			table.insert(kids, ui.canvas(layer))
+			table.insert(stack, ui.canvas(layer))
 		end
 		for id in active do
 			native[id] = true

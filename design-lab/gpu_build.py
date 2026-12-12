@@ -11,6 +11,7 @@ UNIFORM = re.compile(r"(?:(/\*\*(?:(?!\*/)[\s\S])*\*/)\s*)?uniform\s+(\w+)\s+(\w
 CHECK = """
 struct LayerInput { color:vec4f,p:vec2f,size:vec2f,time:f32,scale:f32,params:array<vec4f,4>,radii:vec4f }
 struct FillInput { p:vec2f,size:vec2f,time:f32,scale:f32,params:array<vec4f,4> }
+fn zgx_sample(p:vec2f)->vec4f {return vec4f(p,0.,1.);}
 fn zgx_backdrop(p:vec2f)->vec4f {return vec4f(p,0.,1.);}
 """
 
@@ -26,9 +27,24 @@ def run(source, *flags):
 
 def compile_one(src, row, name):
     shape = row["kind"] == "Shape"
+    # The gallery smooths the heated tips and limits the hue excursion.
+    if name == "heated-shapes":
+        src = src.replace("1.0-abs(x)/len", "1.0-sqrt(x*x+0.0025)/sqrt(len*len+0.0025)")
+        src = src.replace(
+            "col=palette(col)*u_exposure;",
+            """vec3 toned=toHSV(palette(col));
+            float hue=toHSV(u_color).x;
+            toned.x=hue+clamp(fract(toned.x-hue+0.5)-0.5,-0.045,0.085);
+            col=fromHSV(toned)*u_exposure;""",
+        )
     if shape:
         # Keep the gallery's antialiased falloff through a stroke centre.
         src = src.replace("glen > 1e-5 ? g / glen : vec2(0.0)", "g / max(glen, 0.52)")
+    neighbors = (
+        shape and len(re.findall(r"texture(?:2D)?\(\s*u_(?:shape|sdf)\s*,", src)) > 1
+    )
+    if neighbors:
+        src = re.sub(r"textureSize\(u_(?:sdf|shape),\s*0\)", "ivec2(1536,864)", src)
     image = row["kind"] == "Image"
     fields = {}
     samplers = []
@@ -73,6 +89,18 @@ def compile_one(src, row, name):
         out,
         flags=re.DOTALL,
     )
+    if neighbors:
+        # Input coordinates are bottom-up in the library. ZGX samples
+        # the retained mask in local, cropped logical pixels.
+        out = out.replace(
+            "return labMask;",
+            """
+ let p = (vec2f(uv.x,1.-uv.y)-labCrop.xy)/labCrop.zw;
+ let s = zgx_sample(p*labSize);
+ return select(vec4f(0.),vec4f(s.r*64.,s.gb*2.-1.,s.a),s.a>0.);
+""",
+        )
+        out += "\nvar<private> labCrop:vec4f;\n"
     out += "\nvar<private> labSize:vec2f;\nvar<private> labMask:vec4f;\n"
     out += (
         "fn layer(ip:LayerInput)->vec4f {\n"
@@ -85,6 +113,8 @@ def compile_one(src, row, name):
  let st=rect.xy+uv*rect.zw;
  labCoord=vec4f(st.x*768.,(1.-st.y)*432.,0.,1.);
 """
+    if neighbors:
+        out += "labCrop=rect;\n"
     if shape:
         out += """if(ip.color.a<0.001){return vec4f(0.);}
  labMask=vec4f(ip.color.r*64.,ip.color.gb*2.-1.,ip.color.a);
@@ -137,7 +167,7 @@ def build(root, assets, shaders):
     work = root / "tab/gpu_src"
     work.mkdir(exist_ok=True)
     for name, row in shaders.items():
-        if not row["motion"] or name in ("gasfire", "heated-shapes"):
+        if not row["motion"] or name == "gasfire":
             continue
         if row["kind"] == "Image" and row["inputs"]["text"]:
             continue
@@ -146,11 +176,6 @@ def build(root, assets, shaders):
             continue
         try:
             src = path.read_text()
-            if (
-                row["kind"] == "Shape"
-                and len(re.findall(r"texture(?:2D)?\(\s*u_(?:shape|sdf)\s*,", src)) != 1
-            ):
-                continue
             source, fields = compile_one(src, row, name)
         except ValueError as e:
             print("fallback", name, str(e)[:108])

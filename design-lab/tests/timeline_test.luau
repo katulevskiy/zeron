@@ -396,6 +396,27 @@ test("playback: loop wraps, survives a slow frame", function()
 	near(T.stats().pos, 851, "clock, not tick count", 17)
 end)
 
+test("compositor clock follows playback without canvas item redraws", function()
+    local U,D=setup()
+    D.rows.d1={data=T.encode(animated_doc())}
+    local r=make_roots({root("moving",{node("a",0,0,20,20)})})
+    local gpu={retained=true}
+    T.attach({roots=r,did="d1",gpu=gpu})
+    local active,rev,pos=T.signals()
+    open(U,"d1")
+    eq(active:get(),"d1")
+    T.play()
+    U.advance(100)
+    ok(T.stats().ticks>=10)
+    eq(pos:get(),T.stats().pos)
+    eq(#r.items.keys,0)
+    gpu.retained=false
+    U.advance(50)
+    ok(#r.items.keys>0)
+    T.close()
+    eq(active:get(),false)
+end)
+
 test("board: only roots with changed poses redraw; close restores", function()
 	local U, D = setup()
 	D.rows.d1 = { data = T.encode(animated_doc()) }

@@ -672,6 +672,11 @@ local function st(name: string, default: any): any
 	end
 	return s
 end
+-- ZGX prefixes named state with the calling module. Share the actual
+-- signals so a compositor in another file observes the panel's clock.
+function M.signals()
+    return st("active",false), st("rev",0), st("pos",0)
+end
 local function publish()
 	local ok, err = pcall(function()
 		st("pos", 0):set(S.pos)
@@ -780,6 +785,11 @@ local function refresh(force: boolean?)
 	local Ui = U()
 	local function run()
 		for _, cv in canvases do
+            -- The compositor follows the playhead directly for retained tracks.
+            if cv.gpu and cv.gpu.retained then
+                table.clear(cv.sigs)
+                continue
+            end
 			local list = cv.roots:peek() or {}
 			local items = cv.roots.items
 			for i, r in list do
@@ -816,7 +826,14 @@ end
 local tick: () -> ()
 local function schedule()
 	local g = S.gen
-	U().after(M.TICK_MS, function()
+	local delay = M.TICK_MS
+    for _, cv in canvases do
+        if cv.did == S.did and cv.gpu and cv.gpu.retained then
+            delay = 8
+            break
+        end
+    end
+	U().after(delay, function()
 		if g == S.gen and S.playing then
 			tick()
 		end
@@ -1140,7 +1157,7 @@ end
 
 -- A board shows `cv.roots` (tab/roots.luau) of Design `cv.did`. Returns its cleanup.
 function M.attach(cv: any): () -> ()
-	local entry = { roots = cv.roots, did = cv.did, sigs = {} }
+	local entry = { roots = cv.roots, did = cv.did, gpu = cv.gpu, sigs = {} }
 	table.insert(canvases, entry)
 	if S.active then
 		refresh()

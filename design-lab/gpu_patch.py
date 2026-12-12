@@ -12,6 +12,10 @@ def integrate(root, patch):
     ui.on_cleanup(Motion.attach({ roots = roots, view = view, size = size, gpu = nativePaints }))""",
             ),
             (
+                "Timeline.attach({ roots = roots, did = (source :: any).did })",
+                "Timeline.attach({ roots = roots, did = (source :: any).did, gpu = nativePaints })",
+            ),
+            (
                 "-- The Design.\n\t\tui.canvas {",
                 """-- The Design.
         (if ui.shader and ui.layer_shader then require("./gpu").board else ui.canvas)({""",
