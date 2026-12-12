@@ -7,6 +7,11 @@ stays intact for editing, measurement and fallback.
 
 def integrate(root, patch):
     patch(root, "engine/scene", [
+        ("visit(root, nil, 0, nil, nil)\n", 'visit(root, nil, 0, nil, nil)\n\trequire("./paint_runtime")(out)\n'),
+        ("if live and v.pen then live =", """if not live and v.pen and type(v.pen.as) == "string" and v.pen.shader then
+            live = v.pen.as:match("^lab:(shader/[%w_%-]+)$")
+        end
+        if live and v.pen then live ="""),
         ('\tif v.type == "color" then', '''\t-- Some early lab documents contain raw Pen fills. Resolve only a
     -- gallery identifier, never load a file or execute document source.
     if v.type == "shader" and type(v.url) == "string" then
@@ -33,6 +38,8 @@ def integrate(root, patch):
 \t\telseif t == "icon" then''')
     ])
     patch(root, "tab/draw", [
+        ('if bitmap == nil and string.sub(src, 1, 4) == "img:" then',
+         'if p.inputId and not bitmap then continue end\n\t\t\tif bitmap == nil and string.sub(src, 1, 4) == "img:" then'),
         ('\tlocal align = t.align or "left"', '''\t-- Keep native rendering for rotations and while the first frame loads.
     if m.a > 0 and m.d > 0 and math.abs(m.b) + math.abs(m.c) < 1e-8 then
         for _, p in it.fill or {} do

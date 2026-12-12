@@ -107,14 +107,20 @@ serve("import", function(args)'''),
         ui.invoke("zeron.compose.insert", {text=text, newDraft=true})''')])
     patch(root, "init", [
         ('require("./tab/dev").register(zeron, Shell, source_of, dark)', 'require("./tab/dev").register(zeron, Shell, source_of, dark, hold)'),
+        ('ui.read_file(f):after(function(text: string)', '''local ext = if type(f) == "table" then (f.name or ""):lower():match("%.([a-z]+)$") else nil
+        local artifact = if ext == "html" or ext == "htm" then "html" elseif ext == "zip" then "zip" else nil
+        local pending = if artifact then ui.read_file(f, {base64=true} :: any) else ui.read_file(f)
+        if artifact then zeron.toast("Importing static artwork locally…") end
+        pending:after(function(text: string)'''),
+        ('f.path else nil }):after(function(made: any)', 'f.path else nil }, {timeout=30}):after(function(made: any)'),
         ('string.gsub(f.name, "%.zdesign$", "")', 'string.gsub(string.gsub(string.gsub(string.gsub(f.name, "%.pen%.json$", ""), "%.pen$", ""), "%.zreview$", ""), "%.zdesign$", "")'),
-        ('text = text, name = name, source = if type(f)', 'text = text, name = name, format = if type(f) == "table" and string.match(f.name or "", "%.pen%.?%w*$") then "pen" else nil, source = if type(f)'),
+        ('text = text, name = name, source = if type(f)', 'text = text, name = name, format = if artifact then artifact elseif type(f) == "table" and string.match(f.name or "", "%.pen%.?%w*$") then "pen" else nil, source = if type(f)'),
         ('open(made.did, made.name, panel)\n\t\t\t\tif done', '''open(made.did, made.name, panel)
                 if made.warnings and #made.warnings > 0 then zeron.toast(tostring(made.warnings[1])) end
                 if done''')])
     patch(root, "gallery", [
         ("Make one with New, open a .zdesign file, or ask an agent to design something.",
-         "Start from the library or open a .pen, SVG, .zreview or .zdesign file."),
+         "Open a design, SVG or HTML artifact (.html or .zip)."),
         ('local query = ui.use_state("")', '''local query = ui.use_state("")
         local mode = ui.use_state("designs")
         local library = require("./library")(ctx, panel)'''),
@@ -167,7 +173,7 @@ def manifest(root):
             tool["description"] += " For local references use pen-dev or an ID from design_library."
     for name, desc, fields, required in [
         ("design_library", "Find local kits, shader scenes, scripts, styles, looks and guides. "
-         "Actions list, read (source or examples), preview, create (editable copy, index 1-based, 0 for poster).",
+         "Actions list, read (source or examples), preview, create (editable copy, index 1-based, 0 for live fill, -1 for all examples).",
          dict(query="string", kind="string", id="string", action="string", name="string",
               examples="boolean", index="integer", offset="integer", limit="integer"), []),
         ("design_timeline", "Read animation tracks by did. To replace, pass expected=revision and data as timeline JSON (see design_guide).",
@@ -176,8 +182,8 @@ def manifest(root):
          dict(svg="string", name="string"), ["svg"]),
         ("design_generate", "Generate a local image with a configured offline model. Poll the returned ticket with this tool. Supply did for a fill or omit to create a design.",
          dict(did="string", prompt="string", ticket="string", width="integer", height="integer", seed="integer"), []),
-        ("design_render", "Render a shader locally as PNG or a short GIF. Supply did to obtain an image fill, or omit to create a design. Requires the optional local worker.",
-         dict(did="string", id="string", text="string", time="number", preset="string", uniforms="string", gif="boolean"), ["id"]),
+        ("design_render", "Get a looping live shader by default. Keep the entire fill including pen. Place filters above the artwork. Only use still=true for PNG or gif=true for a short GIF. Supply did to obtain an image fill, or omit to create a design. Requires the optional local worker.",
+         dict(did="string", id="string", text="string", time="number", preset="string", uniforms="string", gif="boolean", still="boolean"), ["id"]),
         ("design_media", "Attach base64 PNG, JPEG, GIF or WebP locally. Use zeron plugin design-image DID FILE for files. Returns a fill.",
          dict(did="string", base64="string"), ["did", "base64"])]:
         props = {k: {"type": v} for k, v in fields.items()}
@@ -213,6 +219,9 @@ def main():
         integrate(root)
         manifest(root)
         pack(root, args.assets, args.renders)
+        shaders = json.loads((args.renders / "index.json").read_text())["shaders"]
+        inputs = sorted(k for k, v in shaders.items() if v["kind"] == "Image" and not v["inputs"]["text"])
+        (root/"engine/image_effects.luau").write_text("return {"+",".join("["+json.dumps(k)+"]=true" for k in inputs)+"}\n")
         paths = [f for f in root.rglob("*") if f.is_file()]
         size = sum(f.stat().st_size for f in paths)
         print(len(paths), "files,", round(size/1048576, 2), "MiB")

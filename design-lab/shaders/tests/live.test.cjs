@@ -241,6 +241,31 @@ test('headless gallery: animated frames, switching, presets, uniforms, text, spe
       assert.ok(area>0.1 && area<0.8, 'masked letter area '+area);
     });
 
+    await t.test('chrome lettering animates and survives switching masks', async () => {
+      const job = {id:'chrome-pro', text:'Friday.', time:0.5};
+      const frame = sha((await f(job)).base64);
+      assert.notEqual(frame, sha((await f({...job, time:1.5})).base64));
+      assert.notEqual(frame, sha((await f({...job, text:'Saturday.'})).base64));
+      assert.equal(frame, sha((await f(job)).base64));
+    });
+
+    await t.test('frost requires and samples the board, never the demo', async () => {
+      await assert.rejects(f({id:'frost', time:0}), /backdrop/);
+      for (const [i, color] of ['red','lime'].entries()) {
+        const input = await s.g.page.evaluate(color => {
+          const c = document.createElement('canvas'), ctx = c.getContext('2d');
+          ctx.fillStyle = color;
+          ctx.fillRect(0,0,c.width,c.height);
+          return c.toDataURL().split(',')[1];
+        }, color);
+        const job = {id:'frost', time:0.2, inputId:'99-'+i};
+        const first = await f({...job,input});
+        assert.equal(sha(first.base64), sha((await f(job)).base64));
+        const pixel = await s.g.page.evaluate(() => Array.from(window.__live.x.getImageData(192,108,1,1).data));
+        assert.ok(pixel[i] > pixel[1-i]+80, pixel.join(','));
+      }
+    });
+
     await t.test('other sizes are cropped from the 16:9 frame', async () => {
       assert.deepEqual(imageInfo((await f({ id: 'aurora', time: 0.5, width: 256, height: 256 })).base64).size, [256, 256]);
       assert.deepEqual(imageInfo((await f({ id: 'aurora', time: 0.5, width: 960, height: 540 })).base64).size, [960, 540]);

@@ -31,7 +31,7 @@ const LIMITS = {
 };
 const DEFAULTS = { width: 384, height: 216, text: 'Aa' };
 const BASE = { width: 768, height: 432 }; // the gallery's logical canvas
-const JPEG_QUALITY = 0.82;
+const JPEG_QUALITY = 0.92;
 
 class LiveError extends Error {
   constructor(message) {
@@ -91,7 +91,18 @@ function validateJob(job) {
     return v;
   };
   const width = size('width'), height = size('height');
-  return { ticket, id, time, preset, uniforms, text, width, height, ...(job.glyph === true ? {glyph:true} : {}) };
+  const source = {};
+  if (job.inputId != null) {
+    if (typeof job.inputId !== 'string' || !/^[0-9-]{1,80}$/.test(job.inputId)) bad('invalid input id');
+    source.inputId = job.inputId;
+    if (job.input != null) {
+      if (typeof job.input !== 'string' || job.input.length > 3500000 || !job.input.startsWith("iVBORw0K")) bad('invalid input');
+      const header = Buffer.from(job.input.slice(0, 40),'base64');
+      if (header.length < 24 || header.readUInt32BE(16) > 1024 || header.readUInt32BE(20) > 1024) bad("oversized input");
+      source.input = job.input;
+    }
+  }
+  return { ticket, id, time, preset, uniforms, text, width, height, ...source, ...(job.glyph === true ? {glyph:true} : {}) };
 }
 
 // Canvas pixel ratio: at least the gallery's own 2x (pixel-unit effects such as grain depend on
@@ -227,7 +238,7 @@ function createLive(options = {}) {
       opening = (async () => {
         stats.launches++;
         const g = await withTimeout(open({ gallery, gpu: options.gpu || 'auto', chromium: options.chromium, log }), launchTimeoutMs, 'renderer launch');
-        const s = { g, key: null, dead: false };
+        const s = { g, key: null, dead: false, inputs:new Map() };
         const kill = () => { s.dead = true; };
         g.browser.on('disconnected', kill);
         g.page.on('crash', kill);
@@ -251,19 +262,32 @@ function createLive(options = {}) {
     if (!meta) bad('unknown shader id: ' + j.id);
     if (j.preset != null && j.preset > meta.presets.length) bad('unknown preset ' + j.preset + ' for ' + j.id);
     const usesText = meta.usesText || j.glyph;
+    let input = null;
+    if (j.inputId) {
+      input = j.input || s.inputs.get(j.inputId);
+      if (!input) bad("Refresh board input");
+      s.inputs.delete(j.inputId);
+      s.inputs.set(j.inputId,input);
+      if (s.inputs.size>8) s.inputs.delete(s.inputs.keys().next().value);
+    }
+    if (meta.usesImage && !input && !usesText) bad("This shader needs a board backdrop");
+
     // A background preview should not shade 16x the displayed pixel count.
-    // Keep the gallery's supersampling for type, masks and image filters.
+    // Give filters and chrome at least the gallery's logical resolution.
+    // Using the same surface for both avoids reallocating the WebGL buffer
+    // on every switch between a title and a backdrop.
     const ratio = meta.kind === 'Procedural'
       ? Math.ceil(4 * Math.max(0.5, j.width / BASE.width, j.height / BASE.height)) / 4
-      : ratioFor(j.width, j.height);
-    const key = JSON.stringify([j.id, j.preset, j.uniforms, usesText ? j.text : null, !!j.glyph, ratio]);
+      : (meta.kind === 'Image' || j.id === 'chrome-pro') && j.width <= BASE.width && j.height <= BASE.height
+        ? 1 : ratioFor(j.width, j.height);
+    const key = JSON.stringify([j.id, j.preset, j.uniforms, usesText ? j.text : null, !!j.glyph, j.inputId, ratio]);
     const page = s.g.page;
     if (s.key !== key) {
       s.key = null;
       stats.setups++;
       const r = await withTimeout(page.evaluate(driver.setupShader, {
-        id: j.id, ratio, preset: j.preset, uniforms: j.uniforms, liveKey: j.glyph ? null : key, glyph:j.glyph,
-        text: usesText ? j.text : DEFAULTS.text, shape: 'Type', imageB64: null, imageHash: null,
+        id: j.id, ratio, preset: j.preset, uniforms: j.uniforms, liveKey: key, glyph:j.glyph,
+        text: usesText ? j.text : DEFAULTS.text, shape: 'Type', imageB64: input, imageHash: j.inputId || null,
       }), setupTimeoutMs, 'shader setup');
       if (r.error) {
         // A context lost mid-setup surfaces as a compile error ("null"): restart instead.

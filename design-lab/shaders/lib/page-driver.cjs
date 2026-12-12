@@ -47,10 +47,17 @@ async function setupShader(opts) {
 
   // select() normally deletes the last program. Retain a bounded set on
   // live boards so alternating fills don't compile or rebuild the controls
-  // every frame. Texture-backed effects share mutable textures and must
-  // still perform the full setup.
+  // every frame. Save the exact image/mask/signed-distance textures
+  // with each live program. Gasfire also uses a mutable CPU envelope.
   const programs = (st.livePrograms ||= new Map());
-  const reusable = opts.liveKey && item.kind === 'Procedural' && !item.src.includes('sampler');
+  const reusable = opts.liveKey && item.id !== 'gasfire' && typeof textures !== 'undefined';
+  if (opts.liveKey || st.held) {
+    for (const k of ['image','shape','sdf']) {
+      if (!st.held && textures[k]) gl.deleteTexture(textures[k]);
+      delete textures[k];
+    }
+    st.shapeKey = null;
+  }
   if (st.held && program === st.held) program = null;
   st.held = null;
   if (reusable && programs.has(opts.liveKey)) {
@@ -58,6 +65,11 @@ async function setupShader(opts) {
     const saved = programs.get(opts.liveKey);
     programs.delete(opts.liveKey);
     programs.set(opts.liveKey, saved);
+    Object.assign(textures,saved.maps);
+    if (opts.glyph) {
+      st.glyphMask = saved.mask;
+      st.glyphText = opts.text;
+    }
     selected = item;
     program = st.held = saved.program;
     params = saved.params;
@@ -84,7 +96,7 @@ async function setupShader(opts) {
   if (shapeKey !== st.shapeKey || (opts.glyph && st.glyphText !== opts.text)) {
     $('shape').value = opts.shape;
     $('letters').value = opts.text;
-    shape();
+    if (!opts.liveKey || item.kind === 'Shape' || item.src.includes('u_text') || opts.glyph) shape();
     if (opts.glyph) {
       const mask = document.createElement('canvas');
       mask.width = c.width; mask.height = c.height;
@@ -105,6 +117,12 @@ async function setupShader(opts) {
     $('preset').selectedIndex = idx;
     presetIndex = idx;
     controls();
+  }
+  // Use the exact board crop (no gallery scenes and no 16:9 centre crop).
+  if (opts.liveKey && opts.imageB64 && custom) {
+    ctx.clearRect(0,0,W,H);
+    ctx.drawImage(custom,0,0,W,H);
+    tex('image',c);
   }
   const error = $('error').textContent || null;
 
@@ -169,12 +187,14 @@ async function setupShader(opts) {
     canvas: [cv.width, cv.height],
   };
   if (reusable && !error && program) {
-    if (programs.size >= 12) {
+    if (programs.size >= 6) {
       const first = programs.keys().next().value;
       gl.deleteProgram(programs.get(first).program);
+      for (const texture of Object.values(programs.get(first).maps)) if (texture) gl.deleteTexture(texture);
       programs.delete(first);
     }
-    programs.set(opts.liveKey, { program, params, result });
+    const maps = {image:textures.image,shape:textures.shape,sdf:textures.sdf};
+    programs.set(opts.liveKey, { program, params, result, maps, mask: opts.glyph ? st.glyphMask : null });
     st.held = program;
   }
   return result;

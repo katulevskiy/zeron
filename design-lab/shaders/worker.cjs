@@ -10,6 +10,18 @@ const { spawn, execFile } = require("node:child_process");
 const run = require("node:util").promisify(execFile);
 
 async function render(job) {
+  if (job.kind === 'artifact') {
+    try {
+      if (typeof job.data !== 'string' || job.data.length>11200000) throw Error();
+      const raw=Buffer.from(job.data,'base64');
+      const result=await require('./artifact.cjs').convert(raw,job.zip===true);
+      return {ticket:job.ticket,artifact:result.text,warnings:result.warnings};
+    } catch (error) {
+      const safe=/^(Choose an artifact|Invalid or oversized ZIP|Export a standalone|This artifact needs JavaScript|Artifact is too large|Too many layers)/;
+      return {ticket:job.ticket,error:safe.test(error.message)?error.message.slice(0,160):
+        'Could not read this artifact offline. Try a standalone HTML export with embedded assets.'};
+    }
+  }
   const id = job.id;
   if (typeof id !== "string" || !/^[a-z0-9_-]{1,96}$/.test(id)) throw Error("Invalid shader ID");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zeron-render-"));
@@ -127,8 +139,8 @@ async function loop(input, output, deps = {}) {
     } else if (typeof job.ticket === "string" && job.kind === "live") {
       const reply = await renderReply(job, live.frame);
       warmUntil = Date.now() + 350;
-      await exchange(reply);
-      job = await exchange(poll());
+      const ready = await exchange({...reply,more:true});
+      job = ready.kind === "live" ? ready : await exchange(poll());
     } else if (typeof job.ticket === "string") {
       // A PNG or GIF can occupy the exporter for seconds. The live
       // browser is independent, so keep serving the board during export.

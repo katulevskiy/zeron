@@ -43,8 +43,16 @@ def prepare():
     if manifest.read_text() != orig:
         manifest.write_text(orig)
 
-    def update(name, replacements):
-        path = 'crates/zgx-script/src/'+name+'.rs'
+    gpu = base/"crates/zgx-gpu"
+    spec = subprocess.check_output(["git","-C",src,"show",REV+":crates/zgx-gpu/Cargo.toml"],text=True)
+    for k,v in sorted(workspace.items(),key=lambda pair:-len(pair[0])):
+        spec = spec.replace(k+".workspace = true",k+" = "+json.dumps(v))
+    spec = re.sub(r'path = "\.\./[^"]+"', f'git = "https://github.com/zeronsh/zgx", rev = "{REV}"', spec)
+    if (gpu/"Cargo.toml").read_text() != spec:
+        (gpu/"Cargo.toml").write_text(spec)
+
+    def update(name, replacements, crate="zgx-script"):
+        path = 'crates/'+crate+'/src/'+name+'.rs'
         s = subprocess.check_output(['git','-C',src,'show',REV+':'+path],text=True)
         for old, new in replacements:
             if s.count(old)!=1:
@@ -54,6 +62,7 @@ def prepare():
             (base/path).write_text(s)
 
     update("node", [
+        ("impl UserData for BitmapUd {", "impl UserData for BitmapUd {\n"+(HERE/"bitmap.rs").read_text()),
         ("pub aux_click: Option<Handler>,", """pub aux_click: Option<Handler>,
     pub aux_press: Option<Handler>,
     pub aux_release: Option<Handler>,"""),
@@ -62,7 +71,9 @@ def prepare():
         "on_aux_click" =>''')])
     anchor = "    if let Some(handler) = &rare.aux_click {"
     update("lower", [(anchor, (HERE/'middle.rs').read_text()+anchor)])
-    print("paths = ["+json.dumps(str(local))+"]")
+    import tile_patch
+    update("canvas/tiles", tile_patch.EDITS, "zgx-gpu")
+    print("paths = "+json.dumps([str(local),str(gpu)]))
 
 
 if __name__ == "__main__":

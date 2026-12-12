@@ -7,7 +7,7 @@
 -- local generator on that machine; without that offer nothing is generated.
 -- A prompt is handed only to the worker; status replies carry the ticket and
 -- a state, never the prompt or anything else from the job.
-return function(z, serve, lookup, accept)
+return function(z, serve, lookup, accept, live)
     local current, serial = nil, 0
     local image = nil         -- the job queued or generating, if any
     local jobs = {}           -- ticket -> job, until collected or expired
@@ -59,7 +59,15 @@ return function(z, serve, lookup, accept)
     end, true)
     serve("render_result", function(args)
         worker.seen = os.time()
-        if complete(args) then return {accepted=true} end
+        if complete(args) then
+            -- Reuse the reply for the next ready frame. Regular jobs still
+            -- take precedence and idle renderers resume the normal poll.
+            if args.more and not (current and not current.taken) and not (image and not image.taken) then
+                local ready = nextFrame()
+                if ready then return ready end
+            end
+            return {accepted=true}
+        end
         if current and args.ticket == current.request.ticket and current.taken then
             current.reply = args
             return {accepted=true}
@@ -78,6 +86,9 @@ return function(z, serve, lookup, accept)
     local function request(args)
         local row = lookup(args.id)
         assert(row.kind == "shader", "Pick a shader")
+        if require("./image_effects")[row.id:sub(8)] then
+            return {error="This filter needs the board underneath it. Use a live fill on a layer above the artwork."}
+        end
         if current and os.time() - current.start < 26 then return {error="A shader is rendering. Try again shortly."} end
         local id = string.sub(row.id, 8)
         if id == "soft-shape" then id = "soft-shape-original" end
@@ -98,7 +109,27 @@ return function(z, serve, lookup, accept)
         return accept(row, args, job.reply.base64)
     end
     serve("render_shader", request)
-    z.tool({name="design_render",run=request})
+    z.tool({name="design_render",run=function(args)
+        if args.still or args.gif then return request(args) end
+        return live(args)
+    end})
+
+    -- Reuse the export slot. Only the bytes selected by the user cross
+    -- the bridge. The worker cannot open a path provided by the plugin.
+    local function artifact(data, zip)
+        assert(#data <= 11200000, "Choose a file up to 8 MiB")
+        assert(os.time()-worker.seen < 10, NO_WORKER)
+        assert(not current or os.time()-current.start >= 26, "An export is running. Try again shortly.")
+        serial += 1
+        local job = {start=os.time(),request={ticket="artifact-"..serial.."-"..os.time(),
+            kind="artifact",data=data,zip=zip}}
+        current = job
+        repeat z.sleep(0.05):await() until job.reply or os.time()-job.start >= 23
+        if current == job then current = nil end
+        assert(job.reply, "Artifact import timed out")
+        assert(job.reply.artifact, job.reply.error or "Could not import this file")
+        return job.reply.artifact,job.reply.warnings
+    end
 
     -- ── image generation ────────────────────────────────────────────────
     local TAKE_WAIT = 25      -- seconds for the worker to pick a job up
@@ -216,4 +247,5 @@ return function(z, serve, lookup, accept)
         jobs[job.request.ticket] = nil
         return {error="Image generation timed out"}
     end, true)
+    return artifact
 end

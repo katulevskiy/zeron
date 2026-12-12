@@ -32,7 +32,7 @@ M.MULTI_FPS = 30 -- each, while several show
 M.SLOW_FPS = 12 -- shown, behind another window
 M.DRAG_FPS = 8 -- while the camera moves
 M.MAX_INFLIGHT = 3 -- the renderer is one headless page: more only queues
-M.DEPTH = 2 -- frames asked ahead for a lone shader
+M.DEPTH = 2 -- frames asked ahead with one or two streams
 M.TIMEOUT_MS = 4000 -- a frame not back by then is given up
 M.WAIT_S = 3 -- the service gives up waiting first (no request outlives us)
 M.IDLE_MS = 400 -- while nothing animates: look again (panned in, edited)
@@ -121,6 +121,7 @@ end
 -- A root's live ids and its bounds on the board, once per root table (a
 -- root changes by being replaced).
 local infos = setmetatable({}, { __mode = "k" })
+local captures = setmetatable({}, {__mode="v"})
 local function info(root: any): any
 	local got = infos[root]
 	if got then
@@ -128,8 +129,13 @@ local function info(root: any): any
 	end
 	local set, list = {}, {}
 	local x0, y0, x1, y1 = math.huge, math.huge, -math.huge, -math.huge
-	for _, it in (type(root) == "table" and root.nodes) or {} do
-		for _, p in it.fill or {} do
+	local sources = {}
+    for at, it in (type(root) == "table" and root.nodes) or {} do
+        for layer, p in it.fill or {} do
+            if p.inputId and p.live then
+                local src = {root=table.clone(root), at=at, layer=layer, token=p.inputId}
+                sources[p.live],captures[p.live] = src,src
+            end
 			local id = p.live
 			if type(id) == "string" and not set[id] then
 				set[id] = true
@@ -143,6 +149,7 @@ local function info(root: any): any
 		end
 	end
 	got = { set = set, list = list, box = if x0 <= x1 then { x0, y0, x1, y1 } else nil }
+	got.sources = sources
 	infos[root] = got
 	return got
 end
@@ -386,16 +393,24 @@ local function request(s: any, interval: number, t: number)
 	local ok, err = pcall(function()
 		local base, mask, values = string.match(s.id, "^([^\n]+)\n([^\n]*)\n(.+)$")
 		local args = { id = base or s.id, text = mask, uniforms = values, time = M.elapsed(), wait = M.WAIT_S }
+        local src = captures[s.id]
+        if src then
+            args.id = string.gsub(args.id,"^filter/[^/]+/","")
+            args.inputId = src.token
+            if not src.sent then args.input = src.png end
+        end
 		service():call("live_frame", args, { timeout = M.TIMEOUT_MS / 1000 }):after(function(r: any)
 			if not current() then
 				return
 			end
 			if type(r) ~= "table" or type(r.base64) ~= "string" or r.base64 == "" then
 				finish()
-				fail(s, if type(r) == "table" and r.error then r else "no frame")
+				if src and type(r) == "table" and r.error then src.sent=false end
+                fail(s, if type(r) == "table" and r.error then r else "no frame")
 				poke()
 				return
 			end
+			if src then src.sent = true end
 			local rtt = now() - t
 			s.rtt = if s.rtt then s.rtt * 0.7 + rtt * 0.3 else rtt
 			U.decode_image(r.base64):after(function(bitmap: any)
@@ -531,7 +546,7 @@ function tick()
 	local behind = w.active == false
 	local fps = if behind then M.SLOW_FPS elseif moving then M.DRAG_FPS elseif n == 1 then M.FPS else M.MULTI_FPS
 	local base = 1000 / fps
-	local ahead = if n == 1 and not moving and not behind then M.DEPTH else 1
+	local ahead = if n <= 2 and not moving and not behind then M.DEPTH else 1
 	local busy = 0
 	for _, s in streams do
 		busy += s.busy_n
@@ -549,7 +564,40 @@ function tick()
 		if s.errors > 0 or s.kind then
 			depth = 1
 		end
-		if busy < M.MAX_INFLIGHT and s.busy_n < depth and t >= s.due then
+		local src = captures[s.id]
+        if s.id:sub(1,4) == "gif/" then
+            if t >= s.due then
+                local draw = require("./draw")
+                local key = s.id:sub(5)
+                local bmp = draw.images[key]
+                s.due=t+100
+                if not bmp then
+                    draw.want(key)
+                elseif bmp.animation_frame then
+                    local bitmap,index,left = bmp:animation_frame(M.elapsed(), s.gifIndex)
+                    s.gifIndex, s.got_at = index,t
+                    s.due=t+math.max(interval,left*1000/M.speed)
+                    if bitmap then
+                        s.bitmap=bitmap
+                        s.frames+=1
+                        bump(s)
+                    end
+                else
+                    s.kind,s.message="invalid","Update Design Lab to play GIFs"
+                end
+            end
+        elseif src and not src.png then
+            s.due=t+100
+            if not src.busy then
+                src.busy=true
+                require("./backdrop")(U,src,function(png)
+                    src.busy=false
+                    src.png=png
+                    if not png then s.kind,s.message="invalid","Cannot sample this layer" end
+                    poke()
+                end)
+            end
+        elseif busy < M.MAX_INFLIGHT and s.busy_n < depth and t >= s.due then
 			request(s, interval, t)
 			busy += 1
 			last = at

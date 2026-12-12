@@ -71,6 +71,17 @@ return function(z, serve, lookup, worker_state)
         local req = {kind="live", glyph=if glyph == 1 then true else nil, id=shader, preset=tonumber(preset),
             time=(tonumber(args.time) or 0) % 86400, uniforms=uniforms, text=text}
         local key = (if glyph == 1 then "glyph/" else "") .. shader .. "\0" .. (preset or "") .. "\0" .. (text or "") .. "\0" .. (uniforms or "")
+        if shader == "chrome-pro" or glyph == 1 then req.width,req.height=768,432 end
+        if args.inputId then
+            if type(args.inputId) ~= "string" or #args.inputId > 80 or not args.inputId:match("^[%d%-]+$") then
+                return nil,nil,invalid("Invalid paint revision")
+            end
+            if args.input and (type(args.input) ~= "string" or #args.input>3500000 or args.input:sub(1,8)~="iVBORw0K") then
+                return nil,nil,invalid("Expected a local canvas PNG")
+            end
+            req.input, req.inputId = args.input, args.inputId
+            key ..= "\0"..args.inputId
+        end
         return req, key, nil
     end
 

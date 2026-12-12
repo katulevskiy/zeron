@@ -81,7 +81,7 @@ return function(ctx, panel)
         local actions = {}
         if row.kind == "kit" or row.count then
             table.insert(actions, button(if row.count and row.count>1 then "Open all scenes" else "Open copy",
-                function() create(row) end, true))
+                function() create(row, -1) end, true))
         end
         if row.picture then table.insert(actions, button(if row.kind == "shader" then "Use live fill" else "Use image", function() create(row, 0, text:peek(), uniforms:peek()) end, not row.count)) end
         table.insert(actions, button("Ask agent", function()
@@ -104,11 +104,15 @@ return function(ctx, panel)
                 ui.div {w=104, Field {value=time,placeholder="Time (s)",name="Time",size="sm",w_full=true}},
             })
             table.insert(nodes, Field {value=uniforms,placeholder='Uniforms · {"u_speed":0.5}',name="Uniforms JSON",size="sm",w_full=true})
-            table.insert(nodes, ui.row {w_full=true, items="center",gap="$space.2",
-                button("Render PNG",function() render(false) end,true),
-                button("Render GIF",function() render(true) end),
-                ui.text {function() return if busy:get() then "Working…" else "Local renderer" end,color="$text.tertiary"},
-            })
+            if require("./engine/image_effects")[row.id:sub(8)] then
+                table.insert(nodes, ui.text {"Samples the artwork underneath. Add the live fill above your layers.",w_full=true})
+            else
+                table.insert(nodes, ui.row {w_full=true, items="center",gap="$space.2",
+                    button("Render PNG",function() render(false) end,true),
+                    button("Render GIF",function() render(true) end),
+                    ui.text {function() return if busy:get() then "Working…" else "Local renderer" end,color="$text.tertiary"},
+                })
+            end
         end
         if row.count and row.count > 1 then
             local choices = {}

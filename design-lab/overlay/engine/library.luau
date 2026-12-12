@@ -92,6 +92,21 @@ function M.topic(name)
     end
 end
 
+local function live_fill(row, args, z)
+    local u = args.uniforms
+    if u == "" then u = nil end
+    if type(u) == "string" then
+        assert(#u <= 4096 and u:match("^%s*{"), "Use a JSON object for uniforms")
+        u = z.json.decode(u)
+    end
+    return M.material(row.id, {text=args.text, uniforms=u})
+end
+
+local function artwork(row, fill)
+    return {version="1.0",children={{id="art",type="frame",name=row.title,
+        x=0,y=0,width=960,height=540,fill=fill}}}
+end
+
 function M.install(z, serve, emit, held)
     local Review = require("./review").bind(z, Designs, Images, require("./comments"), Files)
     local function create(name, doc, warnings)
@@ -102,7 +117,15 @@ function M.install(z, serve, emit, held)
         return { did=d.did, name=d.name, version=d.version, warnings=warnings }
     end
 
+    local artifact
     function M.import(args)
+        if args.format == "html" or args.format == "zip" then
+            local text, notes = artifact(args.text, args.format=="zip")
+            local d, warnings = Review.unpack(z.json.decode(text), args.name)
+            for _,message in notes or {} do table.insert(warnings,message) end
+            emit("designs", {})
+            return {did=d.did,name=d.name,warnings=warnings,version=d.version}
+        end
         if args.format == "svg" or string.match(args.text, "^%s*<") then
             local design, warnings = require("./svg").fromSvg(args.text)
             assert(design, warnings[1] or "Invalid SVG")
@@ -167,9 +190,9 @@ function M.install(z, serve, emit, held)
             local doc
             if row.kind == "kit" then
                 doc = z.json.decode(read(row.body))
-            elseif row.example and args.index ~= 0 then
+            elseif row.example and args.index and args.index ~= 0 then
                 local scenes = z.json.decode(read(row.example))
-                if args.index then assert(scenes[args.index], "Unknown scene") scenes = {scenes[args.index]} end
+                if args.index ~= -1 then assert(scenes[args.index], "Unknown scene") scenes = {scenes[args.index]} end
                 local x = 0
                 for _, scene in scenes do
                     scene.x, scene.y = x, 0
@@ -177,14 +200,8 @@ function M.install(z, serve, emit, held)
                 end
                 doc = scenes
             elseif row.picture then
-                local u = args.uniforms
-                if u == "" then u = nil end
-                if type(u) == "string" then
-                    assert(#u <= 4096 and u:match("^%s*{"), "Use a JSON object for uniforms")
-                    u = z.json.decode(u)
-                end
-                local fill = M.material(row.id, {text=args.text, uniforms=u})
-                doc = {{type="frame", name=row.title, width=960, height=540, fill=fill}}
+                local fill = live_fill(row, args, z)
+                return create(args.name or row.title, artwork(row, fill))
             else
                 error("This is a reference. Use read.")
             end
@@ -192,7 +209,7 @@ function M.install(z, serve, emit, held)
         end
         error("Expected list, read, preview or create")
     end
-    require("./render")(z, serve, entry, function(row, args, bytes)
+    artifact = require("./render")(z, serve, entry, function(row, args, bytes)
         local d = if args.did then held(args.did) else nil
         local img = Images.put(bytes)
         local url = "media:" .. img.key
@@ -204,6 +221,14 @@ function M.install(z, serve, emit, held)
         Images.link(d.did, url, img.key)
         if not args.did then emit("designs", {}) end
         return {did=d.did, name=d.name, fill=fill, width=img.w, height=img.h}
+    end, function(args)
+        local row = entry(args.id)
+        assert(row.kind == "shader", "Pick a shader")
+        assert(not args.preset or args.preset=="", "Use uniforms for live fills or still=true for a baked preset")
+        local fill = live_fill(row,args,z)
+        local d = if args.did then held(args.did) else create(row.title, artwork(row,fill))
+        return {did=d.did,name=d.name,fill=fill,width=960,height=540,live=true,
+            backdrop=require("./image_effects")[row.id:sub(8)] or false}
     end)
     serve("library", library)
     z.tool({name="design_library", run=library})
