@@ -1265,7 +1265,11 @@ pub(crate) fn compose(asked: &Value) -> Value {
         ("text", words),
         ("replace", Value::from(matches!(asked.field("replace"), Some(Value::Bool(true))))),
     ];
-    if let Some(session) = asked.field("session").map(text).filter(|s| !s.is_empty()) {
+    // New Chat owns the empty key. A page can navigate and draft in one
+    // turn, before the composer has switched away from the previous chat.
+    if matches!(asked.field("newDraft"), Some(Value::Bool(true))) {
+        fields.push(("session", Value::from("")));
+    } else if let Some(session) = asked.field("session").map(text).filter(|s| !s.is_empty()) {
         fields.push(("session", Value::from(session.as_str())));
     }
     Value::record(fields)
@@ -4386,6 +4390,16 @@ fn reveal(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_draft_never_targets_the_previous_chat() {
+        let request = Value::record([("text", Value::from("draw")), ("newDraft", Value::Bool(true))]);
+        let draft = compose(&request);
+        assert_eq!(draft.field("session").map(text).as_deref(), Some(""));
+        assert!(matches!(draft.field("replace"), Some(Value::Bool(false))));
+        let ordinary = Value::record([("text", Value::from("draw"))]);
+        assert!(compose(&ordinary).field("session").is_none());
+    }
 
     fn item(json: Json) -> Item {
         Item { json }

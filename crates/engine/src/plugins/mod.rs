@@ -7243,6 +7243,8 @@ mod identity_tests;
 #[cfg(test)]
 mod service_tests;
 #[cfg(test)]
+mod design_lab_tests;
+#[cfg(test)]
 mod agents_service_tests;
 #[cfg(all(test, unix))]
 mod git_service_tests;

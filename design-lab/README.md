@@ -1,0 +1,72 @@
+# Design Lab for Zeron
+
+An experimental canvas in the Zeron panel. The branch merges [zeronsh/zeron#1392](https://github.com/zeronsh/zeron/pull/1392) at `7da752b95` with upstream main `6bf020697`. The builder starts with [Vu's Zeron Design](https://github.com/hoangvu12/zeron-design/tree/dfd8ab06325f1c3d3d519c20000ceb9eaf103eb4) and adds the library, file converters, local renderer, generation and review tools. Thanks to Vu for the canvas, layout engine, agent API and prototype player.
+
+## Start the prepared Linux checkout
+
+From the repository root, run
+
+```sh
+python3 design-lab/run.py
+```
+
+Use **Review → Allow** for Design Lab in the new window. You can also find it in **Settings → Plugins**. The local combination has its own ID and no upstream signature. Check the requested permissions before allowing it. It has no plugin network grant.
+
+The launcher uses `~/.local/share/zeron-design-lab` for its own workspace, a local IPC port, a loopback-only edge URL and disabled Zeron error reporting. It leaves the usual Zeron profile alone. Close the lab before refreshing it with `python3 design-lab/run.py --refresh`. Use `--check` to inspect its configuration without launching anything. Keep the terminal open while using the app.
+
+## Try the editor
+
+1. Choose **Designs → Library → Shaders → Aurora**. Open the example scenes as editable frames, use a preset as a picture, or render a PNG or looping GIF with a time and optional uniform values. The shader runs in a headless WebGL context. The canvas stores the result as an image. Render again to change its parameters.
+2. Open **Kits** and try a design system. Edit its layers, variables, components and variants in the canvas. **Objects** creates editable copies of 13 procedural examples. **Styles** contains style briefs and reference images. **Guides** searches local skills and supporting documents.
+3. Select a layer and press **Ctrl+P**. Search for a shader by name or choose **Fill from local image**. Try **Open in second window** to work on the same document alongside the panel.
+4. **Open** accepts `.pen`, scene arrays in `.pen.json`, SVG, `.zdesign` and `.zreview`. The palette exports Pen copies. Imported scripts remain inert. The converter keeps unsupported fields for round trips, flattens pages into one workspace and warns about approximations. Keep the source file. Pen copies may still refer to relative or local images. Use a review file to move the pictures with the design.
+5. For asynchronous review choose **Save review copy**. The reviewer opens the file, pins comments and saves a new review copy. In your original document use **Merge review comments**. This imports feedback without replacing your edits. Share the file yourself. It can contain design content, linked images and discussions.
+
+## Agents and images
+
+First add a local project folder in **New chat** so the agent has a working directory. If you draft a request first, it will appear after you choose the folder. Ask an agent in the lab workspace to use `design_state`, then `design_guide` and `design_library`. A sample prompt is
+
+> Make a web dashboard in a new Design Lab document. Read a typography guide and a style brief from the library. Start with two variants, use an Aurora shader for one chart, then inspect a screenshot and fix any overflow. Leave the variants on the canvas for review.
+
+The tools include `design_execute` for transactional Luau edits, `design_svg` for original vector markup, `design_render` for local shaders, and `design_media` for image bytes. Pass `expectedVersion` on edits to catch changes from other people or agents. Re-read the document if it changes. The service serializes writes. Separate chats can edit a shared document. This experiment does not provide a new multi-user sync server, remote cursors or simultaneous offline editing of the same file.
+
+**Generate** keeps two paths separate.
+
+- **Run local model** uses an opt-in executable. Set `DESIGN_LAB_IMAGE_BIN` to an absolute, trusted wrapper path before starting the lab. It takes a JSON request with prompt, width, height and optional seed on standard input, and writes raw PNG to standard output. The optional [Diffusers wrapper](shaders/diffusers-local.py) needs local weights at `DESIGN_LAB_DIFFUSERS_MODEL` and its Python dependencies. There is no automatic model download. Agents can start `design_generate` and poll it with the returned ticket. The local worker also handles shaders with no image model installed.
+- **Draft GPT Image request** and **Draft SVG request** open New Chat and append a message to its draft for review. GPT Image runs at the provider and requires the chosen agent to have that tool. The plugin does not access subscription credentials. Sending a chat to an external model uses that model's normal connection. For a local file an agent in the lab can run `zeron plugin design-image DID FILE` and apply the returned fill. The command only reads the named file and sends its bytes over the current Zeron IPC connection.
+
+## Rebuild
+
+The repository contains integration code and tests. The assembled plugin, Pen files, local gallery, models, binaries and Vu checkout stay outside version control. You need the existing local Pen asset extraction and gallery to reproduce this installation. No Pen runtime, account, telemetry client or license service is loaded.
+
+- Linux, a working Zeron Rust/ZGX development toolchain, Git, Python 3.12+ with Pillow, Node.js, Chromium and Playwright. Set `SHADER_PLAYWRIGHT` to the installed Playwright module directory if needed. See [renderer options](shaders/README.md).
+- `~/Documents/dev/pen-assets` containing `out/data`, `out/editor/goodies`, `out/editor/images/styles`, `out/skills`, `pencil/skills`, and `styles`. Override with `--assets DIR`. Keep this input trusted. Only the 13 shipped scripts matching `scripts.sha256` run during assembly.
+- `~/Downloads/Pen Shader Gallery.html`, or set `PEN_SHADER_GALLERY` to the existing trusted gallery. Its JS and GLSL run in the local renderer. The build renders the gallery once, then packs the previews with the source data. Shader effects needing extra inputs can look different from Pen. Check the warnings in the library and the renderer's `index.json`.
+
+```sh
+# Initial setup, including fetching Vu's public repository if missing
+design-lab/setup.sh
+# Or give setup.sh --vu /path/to/zeron-design for an existing local checkout
+# Reassemble only, using build/vu and build/renders
+python3 -B design-lab/build.py
+python3 design-lab/run.py --refresh
+```
+
+The builder verifies the pinned Git object by extracting that commit, checks every integration anchor, removes the original signature and network permission, and rejects packages above the engine limits. It writes `design-lab/build/design-lab/`. The RPC layer keeps plugin approval and verified snapshots. You need the branch's engine, CLI and desktop host together.
+
+## Tests
+
+Run from the checkout root after assembly.
+
+```sh
+design-lab/tests/pen/run.sh
+luau design-lab/tests/review_test.luau
+luau design-lab/tests/svg_test.luau
+luau design-lab/tests/window_test.luau -a "$(cat design-lab/overlay/tab/dev.luau)"
+python3 -B design-lab/search_index.py --selftest
+node --test design-lab/shaders/tests/*.test.cjs
+cargo test -p zeron-engine --lib plugins::
+DESIGN_LAB_PLUGIN="$PWD/design-lab/build/design-lab" cargo test -p zeron-engine --lib design_lab_tests -- --ignored --test-threads=1
+```
+
+Engine fixtures create temporary profiles and keys. The image transport test uses a fixture in place of real model inference. Corpus tests check conversion and scene construction. They cannot establish visual parity for every imported document.
