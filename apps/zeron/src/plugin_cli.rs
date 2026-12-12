@@ -142,6 +142,62 @@ pub async fn run(
     let client = connect(ipc_port, data_dir).await?;
     let call = |method: &'static str, params: Value| call(&client, method, params);
     match command {
+        PluginCommand::DesignRenderer => {
+            use std::io::{BufRead, Write};
+            // No network listener or plugin-provided process/path. The local
+            // renderer initiates each exchange and can stop by closing stdin.
+            for line in std::io::stdin().lock().lines() {
+                let line = line?;
+                anyhow::ensure!(line.len() <= 22 * 1024 * 1024, "Image too large");
+                let args: Value = serde_json::from_str(&line)?;
+                let method = if args["ticket"].is_string() {
+                    "render_result"
+                } else {
+                    "render_next"
+                };
+                let response = call(
+                    methods::CALL_PLUGIN_SERVICE,
+                    json!({ "plugin": "design-lab", "method": method, "args": args, "timeout": 10 }),
+                )
+                .await?;
+                anyhow::ensure!(response["ok"] == true, "{}", response["message"]);
+                println!("{}", response["value"]);
+                std::io::stdout().flush()?;
+            }
+        }
+        PluginCommand::DesignImage { did, path } => {
+            use base64::Engine;
+            use std::io::Read;
+
+            // Bytes go to the enabled plugin via the existing authenticated IPC.
+            // The plugin receives neither a filesystem path nor a file capability.
+            const LIMIT: u64 = 15 * 1024 * 1024;
+            anyhow::ensure!(path.is_file(), "Choose a regular image file");
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)?
+                .take(LIMIT + 1)
+                .read_to_end(&mut bytes)?;
+            anyhow::ensure!(bytes.len() as u64 <= LIMIT, "Image exceeds 15 MiB");
+            anyhow::ensure!(
+                bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                    || bytes.starts_with(b"\xff\xd8\xff")
+                    || bytes.starts_with(b"GIF87a")
+                    || bytes.starts_with(b"GIF89a")
+                    || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP")),
+                "Expected PNG, JPEG, GIF or WebP"
+            );
+            let image = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let response = call(
+                methods::CALL_PLUGIN_TOOL,
+                json!({ "plugin": "design-lab", "tool": "design_media",
+                        "args": { "did": did, "base64": image } }),
+            )
+            .await?;
+            anyhow::ensure!(response["ok"] == true, "{}", response["message"]);
+            let result = &response["value"];
+            anyhow::ensure!(result["fill"].is_object(), "{}", result["error"]);
+            println!("{}", result["fill"]);
+        }
         PluginCommand::New {
             id,
             name,
