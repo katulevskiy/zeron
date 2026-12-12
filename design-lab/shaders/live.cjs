@@ -92,6 +92,7 @@ function validateJob(job) {
   };
   const width = size('width'), height = size('height');
   const source = {};
+  if (job.field === true && id === 'chrome-pro') source.field = true;
   if (job.inputId != null) {
     if (typeof job.inputId !== 'string' || !/^[0-9-]{1,80}$/.test(job.inputId)) bad('invalid input id');
     source.inputId = job.inputId;
@@ -182,6 +183,42 @@ function pageLoseContext() {
   return !!ext;
 }
 
+// Pack the gallery's antialiased distance and normal map once per text
+// change. Keep its GL bindings intact when other effects are playing.
+function pageField({text,glyph}) {
+  const saved = tex, oldShape = $('shape').value, oldLetters = $('letters').value;
+  let field;
+  try {
+    tex = (key,data) => { if (key==='sdf') field=data; };
+    $('shape').value='Type'; $('letters').value=text;
+    shape();
+  } finally {
+    tex=saved;
+    $('shape').value=oldShape; $('letters').value=oldLetters;
+  }
+  const w=c.width,h=c.height;
+  const result=document.createElement('canvas');
+  result.width=w; result.height=h;
+  const g=result.getContext('2d'), im=g.createImageData(w,h);
+  let x0=w,x1=0,y0=h,y1=0;
+  for (let y=0;y<h;y++) for(let x=0;x<w;x++) {
+    const i=((h-y-1)*w+x)*4,j=(y*w+x)*4;
+    if (!field[i+3]) continue;
+    x0=Math.min(x0,x); y0=Math.min(y0,y); x1=Math.max(x1,x); y1=Math.max(y1,y);
+    im.data[j]=field[i]*255/64;
+    im.data[j+1]=127.5*(1+field[i+1]);
+    im.data[j+2]=127.5*(1+field[i+2]);
+    im.data[j+3]=255*field[i+3];
+  }
+  if (x0>x1) return null;
+  g.putImageData(im,0,0);
+  if (!glyph) return result.toDataURL().split(',')[1];
+  const crop=document.createElement('canvas');
+  crop.width=x1-x0+1; crop.height=Math.ceil((y1-y0+1)*1.24);
+  crop.getContext('2d').drawImage(result,-x0,Math.floor((crop.height-y1-y0)/2));
+  return crop.toDataURL().split(',')[1];
+}
+
 // --- renderer ---
 
 function withTimeout(promise, ms, what) {
@@ -261,6 +298,11 @@ function createLive(options = {}) {
     const meta = s.kinds.get(j.id);
     if (!meta) bad('unknown shader id: ' + j.id);
     if (j.preset != null && j.preset > meta.presets.length) bad('unknown preset ' + j.preset + ' for ' + j.id);
+    if (j.field) {
+      const base64=await withTimeout(s.g.page.evaluate(pageField,{text:j.text,glyph:j.glyph}),setupTimeoutMs,'chrome mask');
+      if (!base64) bad('Empty text mask');
+      return {ticket:j.ticket,base64};
+    }
     const usesText = meta.usesText || j.glyph;
     let input = null;
     if (j.inputId) {

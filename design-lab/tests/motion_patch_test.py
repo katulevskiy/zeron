@@ -73,6 +73,9 @@ def main():
         shutil.copy(HERE / "tests" / "motion_test.luau", lab / "tests")
         shutil.copy(HERE / "overlay" / "tab" / "motion.luau", root / "tab" / "motion.luau")
         patch = build_patch()
+        if "local nativePaints" in (root / "tab" / "canvas.luau").read_text():
+            import gpu_patch
+            gpu_patch.integrate(root, lambda r,path,reps: patch(r,path,[(b,a) for a,b in reversed(reps)]))
         # Undo later transformations on this copy before testing the original anchors.
         import glyph_patch, timeline_patch
         for filename, marker, module in [

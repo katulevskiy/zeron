@@ -222,7 +222,7 @@ local function shown(): { string }
 			local inf = info(r)
 			if #inf.list > 0 and in_view(cv, inf) then
 				for _, id in inf.list do
-					if not seen[id] then
+					if not seen[id] and not (cv.gpu and cv.gpu[id]) then
 						seen[id] = true
 						table.insert(ids, id)
 					end
@@ -659,7 +659,7 @@ end
 -- A board shows `cv.roots` (tab/roots.luau) through `cv.view` ({x, y, zoom})
 -- in `cv.size` ({w, h}). Returns the function that lets it go (on cleanup).
 function M.attach(cv: any): () -> ()
-	local entry = { roots = cv.roots, view = cv.view, size = cv.size }
+	local entry = { gpu=cv.gpu, roots = cv.roots, view = cv.view, size = cv.size }
 	table.insert(canvases, entry)
 	if not started then
 		started, clock = true, 0
@@ -719,6 +719,19 @@ function M.set_playing(on: boolean)
 			st:set(on)
 		end)
 	end
+end
+
+function M.watch(playing,speed)
+    states[playing]=true
+    speed_states[speed]=true
+end
+
+function M.mask(text, glyph, done)
+    service():call("live_frame", {id=if glyph then "glyph/shader/chrome-pro" else "shader/chrome-pro",
+        text=text,field=true,wait=7}, {timeout=8}):after(function(r)
+        if not r or not r.base64 then done(nil) return end
+        the_ui().decode_image(r.base64):after(done,function() done(nil) end)
+    end,function() done(nil) end)
 end
 
 function M.toggle()

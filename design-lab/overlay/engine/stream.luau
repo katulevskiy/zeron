@@ -71,6 +71,10 @@ return function(z, serve, lookup, worker_state)
         local req = {kind="live", glyph=if glyph == 1 then true else nil, id=shader, preset=tonumber(preset),
             time=(tonumber(args.time) or 0) % 86400, uniforms=uniforms, text=text}
         local key = (if glyph == 1 then "glyph/" else "") .. shader .. "\0" .. (preset or "") .. "\0" .. (text or "") .. "\0" .. (uniforms or "")
+        if args.field == true and shader == "chrome-pro" then
+            req.field = true
+            key ..= "\0field"
+        end
         if shader == "chrome-pro" or glyph == 1 then req.width,req.height=768,432 end
         if args.inputId then
             if type(args.inputId) ~= "string" or #args.inputId > 80 or not args.inputId:match("^[%d%-]+$") then

@@ -249,6 +249,19 @@ test('headless gallery: animated frames, switching, presets, uniforms, text, spe
       assert.equal(frame, sha((await f(job)).base64));
     });
 
+    await t.test('one-shot native fields are stable and leave active GL bindings untouched', async () => {
+      const live = {id:'chrome-pro',text:'Friday',time:1.5};
+      const prior = await f(live);
+      const first = await f({...live,field:true});
+      assert.equal(imageInfo(first.base64).type,'png');
+      assert.notEqual(sha(prior.base64),sha(first.base64));
+      assert.equal(sha(first.base64),sha((await f({...live,time:3,field:true})).base64));
+      const glyph = await f({...live,field:true,glyph:true});
+      assert.ok(imageInfo(glyph.base64).size[1]<imageInfo(first.base64).size[1]);
+      assert.notEqual(sha(first.base64),sha((await f({...live,field:true,text:'Tuesday'})).base64));
+      assert.equal(sha(prior.base64),sha((await f(live)).base64));
+    });
+
     await t.test('frost requires and samples the board, never the demo', async () => {
       await assert.rejects(f({id:'frost', time:0}), /backdrop/);
       for (const [i, color] of ['red','lime'].entries()) {

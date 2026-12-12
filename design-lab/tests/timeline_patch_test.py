@@ -86,6 +86,9 @@ def main():
         shutil.copy(HERE / "tests" / "timeline_test.luau", lab / "tests")
         shutil.copy(HERE / "overlay" / "tab" / "timeline.luau", root / "tab" / "timeline.luau")
         patch = build_patch()
+        if "local nativePaints" in (root / "tab" / "canvas.luau").read_text():
+            import gpu_patch
+            gpu_patch.integrate(root, lambda r,path,reps: patch(r,path,[(b,a) for a,b in reversed(reps)]))
         revert = lambda r, path, reps: patch(r, path, [(b, a) for a, b in reversed(reps)])  # noqa: E731
         if "Timeline.drawer(" in (root / "tab" / "canvas.luau").read_text():
             for path, reps in timeline_patch.EDITS:

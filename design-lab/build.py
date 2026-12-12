@@ -147,8 +147,8 @@ serve("import", function(args)'''),
     patch(root, "tab/shell", [
         ('label = "Share link…"', 'label = "Save review copy…"'),
         ('for _, t in TOOLS do\n\t\t\tlocal name, key', 'require("./lab").actions(source, sel_ids, edit, acts)\n        for _, t in TOOLS do\n\t\t\tlocal name, key')])
-    import board_patch, pan_patch, comments_patch, live_patch, font_patch, speed_patch, pin_storage_patch, frame_patch, latency_patch, timeline_patch, glyph_patch
-    for extension in (board_patch, pan_patch, comments_patch, live_patch, font_patch, speed_patch, pin_storage_patch, frame_patch, latency_patch, timeline_patch, glyph_patch):
+    import board_patch, pan_patch, comments_patch, live_patch, font_patch, speed_patch, pin_storage_patch, frame_patch, latency_patch, timeline_patch, glyph_patch, gpu_patch
+    for extension in (board_patch, pan_patch, comments_patch, live_patch, font_patch, speed_patch, pin_storage_patch, frame_patch, latency_patch, timeline_patch, glyph_patch, gpu_patch):
         extension.integrate(root, patch)
     for path in root.rglob("*.luau"):
         if "pack" not in path.parts:
@@ -220,6 +220,8 @@ def main():
         manifest(root)
         pack(root, args.assets, args.renders)
         shaders = json.loads((args.renders / "index.json").read_text())["shaders"]
+        import gpu_build
+        gpu_build.build(root,args.assets,shaders)
         inputs = sorted(k for k, v in shaders.items() if v["kind"] == "Image" and not v["inputs"]["text"])
         (root/"engine/image_effects.luau").write_text("return {"+",".join("["+json.dumps(k)+"]=true" for k in inputs)+"}\n")
         paths = [f for f in root.rglob("*") if f.is_file()]
