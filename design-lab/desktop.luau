@@ -42,6 +42,24 @@ local function show(k, kind, title, data)
     state.open(k, "plugin", {plugin="design-lab",plugin_kind=kind,icon="palette",title=title,data=data})
 end
 
+function M.feedback(tab)
+    local route = require("@app/screens/shell/route")
+    local store = require("@app/screens/chat/store")
+    local sessions = require("@account/sessions")
+    local ds = require("@ds")
+    require("@app/screens/panel/feedback").handle(tab, {
+        current=function()
+            local current = route.current:peek()
+            return if current.name == "session" then current.session else nil
+        end,
+        notice=function(message) ds.toast.show {title=message} end,
+        id=store.new_id, send=store.send, create=sessions.create,
+        link=function(id,did,title)
+            show("chat:"..id,"design",title,{key=did,did=did})
+        end,
+    })
+end
+
 function M.follow(tab, id)
     if not tab then return end
     show("chat:"..id, "design", tab.title, tab.data)

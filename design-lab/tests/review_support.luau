@@ -319,6 +319,8 @@ function S.new_db(): any
 			end
 			return out
 		end
+		local ignore
+		sql, ignore = string.gsub(sql, " ON CONFLICT%(key%) DO NOTHING$", "")
 		local replace = string.match(sql, "^INSERT%s+OR%s+REPLACE%s") ~= nil
 		local t, cols, vals = string.match(sql, "^INSERT[%w%s]-%sINTO%s+([%w_]+)%s*%(([^%)]*)%)%s*VALUES%s*%((.*)%)$")
 		if t then
@@ -330,6 +332,7 @@ function S.new_db(): any
 			local list = rows(t)
 			for i, r in list do
 				if same_key(t, r, row) then
+					if t == "images" and ignore == 1 then return {} end
 					if not replace then
 						error("fake db: UNIQUE constraint failed: " .. t)
 					end

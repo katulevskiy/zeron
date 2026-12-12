@@ -91,7 +91,7 @@ function validateJob(job) {
     return v;
   };
   const width = size('width'), height = size('height');
-  return { ticket, id, time, preset, uniforms, text, width, height };
+  return { ticket, id, time, preset, uniforms, text, width, height, ...(job.glyph === true ? {glyph:true} : {}) };
 }
 
 // Canvas pixel ratio: at least the gallery's own 2x (pixel-unit effects such as grain depend on
@@ -110,7 +110,7 @@ function pagePrepare() {
   return { lost: !gl || gl.isContextLost() };
 }
 
-function pageFrame({ t, outW, outH, png, quality }) {
+function pageFrame({ t, outW, outH, png, quality, glyph }) {
   if (!gl || gl.isContextLost()) return { lost: true };
   if (!program) return { error: 'no shader program' };
   const L = (window.__live ||= {});
@@ -126,7 +126,33 @@ function pageFrame({ t, outW, outH, png, quality }) {
   const cw = cv.width, ch = cv.height, s = Math.max(outW / cw, outH / ch), sw = outW / s, sh = outH / s;
   x.clearRect(0, 0, outW, outH);
   x.drawImage(cv, (cw - sw) / 2, (ch - sh) / 2, sw, sh, 0, 0, outW, outH);
-  let alpha = !!png;
+  if (glyph) {
+    // Crop once per mask. Cut off any opaque background produced by
+    // a shader so only the letters are drawn into the text layer.
+    if (!L.glyph || L.glyph.text !== glyph) {
+      const m = document.createElement('canvas');
+      m.width = c.width; m.height = c.height;
+      const g = m.getContext('2d');
+      g.drawImage(window.__shaderCli.glyphMask, 0, 0);
+      const a = g.getImageData(0,0,m.width,m.height).data;
+      let x0=m.width, y0=m.height, x1=0, y1=0;
+      for (let i=3; i<a.length; i+=4) if (a[i]) {
+        const u=(i>>2)%m.width, v=Math.floor((i>>2)/m.width);
+        x0=Math.min(x0,u); y0=Math.min(y0,v); x1=Math.max(x1,u); y1=Math.max(y1,v);
+      }
+      if (x1 < x0 || y1 < y0) return {error:'Empty glyph mask'};
+      const pad=(y1-y0)*0.12;
+      L.glyph={text:glyph,m,rect:[x0,y0-pad,x1-x0+1,y1-y0+1+2*pad]};
+    }
+    const {m,rect}=L.glyph;
+    const crop=rect.map((v,i)=>v*(i%2 ? ch/m.height : cw/m.width));
+    x.clearRect(0,0,outW,outH);
+    x.drawImage(cv,...crop,0,0,outW,outH);
+    x.globalCompositeOperation='destination-in';
+    x.drawImage(m,...rect,0,0,outW,outH);
+    x.globalCompositeOperation='source-over';
+  }
+  let alpha = !!png || !!glyph;
   if (!alpha) {
     const d = x.getImageData(0, 0, outW, outH).data;
     for (let i = 3; i < d.length; i += 4) if (d[i] !== 255) { alpha = true; break; }
@@ -224,15 +250,19 @@ function createLive(options = {}) {
     const meta = s.kinds.get(j.id);
     if (!meta) bad('unknown shader id: ' + j.id);
     if (j.preset != null && j.preset > meta.presets.length) bad('unknown preset ' + j.preset + ' for ' + j.id);
-    const usesText = meta.usesText;
-    const ratio = ratioFor(j.width, j.height);
-    const key = JSON.stringify([j.id, j.preset, j.uniforms, usesText ? j.text : null, ratio]);
+    const usesText = meta.usesText || j.glyph;
+    // A background preview should not shade 16x the displayed pixel count.
+    // Keep the gallery's supersampling for type, masks and image filters.
+    const ratio = meta.kind === 'Procedural'
+      ? Math.ceil(4 * Math.max(0.5, j.width / BASE.width, j.height / BASE.height)) / 4
+      : ratioFor(j.width, j.height);
+    const key = JSON.stringify([j.id, j.preset, j.uniforms, usesText ? j.text : null, !!j.glyph, ratio]);
     const page = s.g.page;
     if (s.key !== key) {
       s.key = null;
       stats.setups++;
       const r = await withTimeout(page.evaluate(driver.setupShader, {
-        id: j.id, ratio, preset: j.preset, uniforms: j.uniforms,
+        id: j.id, ratio, preset: j.preset, uniforms: j.uniforms, liveKey: j.glyph ? null : key, glyph:j.glyph,
         text: usesText ? j.text : DEFAULTS.text, shape: 'Type', imageB64: null, imageHash: null,
       }), setupTimeoutMs, 'shader setup');
       if (r.error) {
@@ -243,7 +273,7 @@ function createLive(options = {}) {
       }
       s.key = key;
     }
-    const f = await withTimeout(page.evaluate(pageFrame, { t: j.time, outW: j.width, outH: j.height, png: meta.kind === 'Shape', quality: JPEG_QUALITY }), frameTimeoutMs, 'frame');
+    const f = await withTimeout(page.evaluate(pageFrame, { t: j.time, outW: j.width, outH: j.height, png: meta.kind === 'Shape', glyph:j.glyph ? j.text : null, quality: JPEG_QUALITY }), frameTimeoutMs, 'frame');
     if (f.lost) throw Object.assign(new Error('WebGL context lost'), { recover: true });
     if (f.error) throw Object.assign(new Error(f.error), { recover: true });
     const comma = f.url.indexOf(',');

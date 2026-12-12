@@ -73,9 +73,24 @@ def main():
         shutil.copy(HERE / "tests" / "motion_test.luau", lab / "tests")
         shutil.copy(HERE / "overlay" / "tab" / "motion.luau", root / "tab" / "motion.luau")
         patch = build_patch()
+        # Undo later transformations on this copy before testing the original anchors.
+        import glyph_patch, timeline_patch
+        for filename, marker, module in [
+                ("engine/scene", "glyph/", glyph_patch),
+                ("tab/canvas", 'require("./timeline")', timeline_patch),
+                ]:
+            if marker in (root / (filename + ".luau")).read_text():
+                if module is timeline_patch:
+                    for path, reps in timeline_patch.EDITS:
+                        patch(root, path, [(b, a) for a, b in reversed(reps)])
+                    continue
+                module.integrate(root, lambda r, path, reps: patch(r, path, [(b, a) for a, b in reversed(reps)]))
         if 'require("./speed")' in (root / "tab/draw.luau").read_text():
             import speed_patch
-            speed_patch.integrate(root, lambda r, path, reps: patch(r, path, [(b, a) for a, b in reversed(reps)]))
+            def undo_draw(r, path, reps):
+                if path == "tab/draw":
+                    patch(r, path, [(b, a) for a, b in reversed(reps)])
+            speed_patch.integrate(root, undo_draw)
         already = "Motion.frame(p.live)" in (root / "tab" / "draw.luau").read_text()
         if already:
             # (build.py applied it: undo it on the copy, then apply it again)

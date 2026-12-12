@@ -230,6 +230,15 @@ test('headless gallery: animated frames, switching, presets, uniforms, text, spe
       assert.equal(imageInfo(hi.base64).type, 'png');
       assert.deepEqual(imageInfo(hi.base64).size, [384, 216]);
       assert.notEqual(sha(hi.base64), sha(zr.base64));
+      const lettering = await f({ id: 'aurora', time: 0.5, text: 'Lab', glyph:true });
+      assert.equal(imageInfo(lettering.base64).type, 'png');
+      const area = await s.g.page.evaluate(() => {
+        const a = window.__live.x.getImageData(0,0,384,216).data;
+        let visible = 0;
+        for (let i=3;i<a.length;i+=4) if (a[i]>127) visible++;
+        return visible/(384*216);
+      });
+      assert.ok(area>0.1 && area<0.8, 'masked letter area '+area);
     });
 
     await t.test('other sizes are cropped from the 16:9 frame', async () => {

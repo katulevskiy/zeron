@@ -8,11 +8,20 @@
 -- A prompt is handed only to the worker; status replies carry the ticket and
 -- a state, never the prompt or anything else from the job.
 return function(z, serve, lookup, accept)
-    local nextFrame, complete = require("./stream")(z, serve, lookup)
     local current, serial = nil, 0
     local image = nil         -- the job queued or generating, if any
     local jobs = {}           -- ticket -> job, until collected or expired
     local worker = {seen=-1000, images=false}
+    -- For live frames: "none" when no worker polls (answered at once, never
+    -- queued), "busy" while it renders an export (it polls again after).
+    local function worker_state()
+        if current and current.taken and os.time() - current.start < 26 then return "busy" end
+        -- (a first compile can keep a working renderer from polling for seconds)
+        if os.time() - worker.seen > 10 then return "none" end
+        return "ok"
+    end
+    local nextFrame, complete, wanted = require("./stream")(z, serve, lookup, worker_state)
+    local LIVE_HOLD = 0.03    -- render_next waits this long for a live frame
     local IMAGE_ROW = {title="Generated image"}
     local NO_WORKER = "Start the local renderer with node design-lab/shaders/worker.cjs"
 
@@ -30,6 +39,21 @@ return function(z, serve, lookup, accept)
         if type(args) == "table" and args.live then
             local req = nextFrame()
             if req then return req end
+            -- (boards are playing: the next frame is usually a few ms away,
+            -- so hold the poll briefly rather than send the worker to sleep)
+            if wanted() then
+                local waited = 0
+                while waited < LIVE_HOLD and not (current and not current.taken) do
+                    z.sleep(0.002):await()
+                    waited += 0.002
+                    req = nextFrame()
+                    if req then return req end
+                end
+                if current and not current.taken then
+                    current.taken = true
+                    return current.request
+                end
+            end
         end
         return {idle=true}
     end, true)

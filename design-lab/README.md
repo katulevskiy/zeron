@@ -16,7 +16,7 @@ The launcher uses `~/.local/share/zeron-design-lab` for its own workspace, a loc
 
 ## Try the editor
 
-1. Choose **Designs → Library → Shaders → Aurora**. Open the example scenes as editable frames, choose **Use live fill**, or render a PNG or looping GIF. Live fills take an optional text mask and JSON uniforms. The time field applies to exports. A local WebGL worker streams frames to visible boards. Use the top-right pause control to freeze playback. The playback target is 24 fps with a lower rate during camera movement. Panning runs independently. Screenshots, prototype playback and unavailable workers use the stored poster. Generic image and shape inputs can differ from the original Pen scene.
+1. Choose **Designs → Library → Shaders → Aurora**. Open the example scenes as editable frames, choose **Use live fill**, or render a PNG or looping GIF. Live fills take an optional text mask and JSON uniforms. The time field applies to exports. A local WebGL worker streams frames to visible boards. Use the top-right pause control to freeze playback. Click the speed multiplier to cycle through 1×, 2×, 4×, 8× and 0.5×. The worker targets 60 fps for one effect and 30 per effect for several, with a lower rate during camera movement. Actual throughput depends on shader cost and GPU. Single-line text previews use the gallery’s font mask, so the typeface, spacing and effects outside the letters can differ. Panning runs independently. Screenshots, prototype playback and unavailable workers use the stored poster. Generic image and shape inputs can differ from the original Pen scene.
 2. Open **Kits** and try a design system. Edit its layers, variables, components and variants in the canvas. **Objects** creates editable copies of 13 procedural examples. **Styles** contains style briefs and reference images. **Guides** searches local skills and supporting documents.
 3. Select a layer and press **Ctrl+P**. Search for a shader by name or choose **Fill from local image**. Try **Open in second window** to work on the same document alongside the panel.
 4. **Open** accepts `.pen`, scene arrays in `.pen.json`, SVG, `.zdesign` and `.zreview`. The palette exports Pen copies. Imported scripts remain inert. The converter keeps unsupported fields for round trips, flattens pages into one workspace and warns about approximations. Keep the source file. Pen copies may still refer to relative or local images. Use a review file to move the pictures with the design.
@@ -26,7 +26,9 @@ The launcher uses `~/.local/share/zeron-design-lab` for its own workspace, a loc
 
 - Open the right panel and choose **Designs** or the palette icon to work beside an existing chat. The expand button hides the gallery or chat. Restore it with the same button. Hold the mouse wheel and drag to pan.
 - Select layers and type in the field below the board. **Add to chat** inserts the board ID, selection and request in that chat. From the standalone gallery, **Open in chat** opens New Chat with the draft and board. Check the draft, pick your model and send in Zeron. A chat elsewhere does not automatically receive your board.
-- Press **C** on the canvas or choose the comment bubble, then click a layer and type a revision. Enter saves the pin and queues it. Repeat to bundle notes. Open the pin count to remove a note from the draft without deleting its thread. Existing comments can be queued again from the Comments panel.
+- Press **C** or choose the comment bubble. Hover to check the highlighted target. Click a control, Alt-click to target its inner layer, or drag a rectangle with the left button. Enter saves the pin with a snapshot of the target and selected layers. The numbers beside the chat action open the draft list. Remove a pin here to keep its thread without including it in the request.
+- Right-click the comment bubble and toggle **Auto-send comments**. Only new pins go directly to the attached chat or, outside a chat, a dedicated design agent for this board. It uses New Chat’s local project and model settings. This can start paid model work. The toggle is off by default and scoped to the current board and destination for the app session. Click the Auto badge to turn it off. To retry a failed send, queue the saved comment manually.
+- Select a layer and click **Motion timeline** at the top right. Choose Fade up, Pop, Slide in or Spin, or scrub and set individual keys for position, opacity, rotation and scale. Set duration, easing and loop, then press Play. Close the timeline to see the design at rest. Keys are saved separately in the local workspace and stay out of design exports and undo history. Agents can read and update them with `design_timeline` and a revision check.
 - Pen imports retain path bounds, sizing fallbacks, text growth and themed aliases. Prompts and notes become editable cards. Embedded scripts and browser nodes have visual stand-ins. The importer never executes them.
 
 ## Fonts
@@ -90,6 +92,13 @@ python3 -B design-lab/search_index.py --selftest
 python3 -B -m unittest discover -s design-lab/tests -p '*_test.py'
 python3 -B design-lab/tests/motion_patch_test.py
 luau design-lab/tests/pins_test.luau
+luau design-lab/tests/feedback_test.luau -a "$(cat design-lab/overlay/tab/board.luau)"
+luau design-lab/tests/animation_test.luau
+luau design-lab/tests/stream_test.luau
+python3 -B design-lab/tests/timeline_patch_test.py
+python3 -B design-lab/tests/pin_storage_patch_test.py
+python3 -B design-lab/tests/pins_patch_test.py
+python3 -B -m unittest discover -s design-lab/tests -p '*_test.py'
 luau design-lab/tests/speed_test.luau -a "$(cat design-lab/overlay/tab/speed.luau)"
 python3 -B design-lab/tests/speed_bench.py --rounds 3
 node --test design-lab/shaders/tests/*.test.cjs

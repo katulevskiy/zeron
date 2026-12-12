@@ -2,9 +2,10 @@
 
 
 def integrate(root, patch):
+    patch(root, "tab/shell", [("function M.Shell(props: { source: any,", "function M.Shell(props: { source: any, labSession: string?,")])
     patch(root, "init", [
         ('return Shell.Shell { source = source, id = did, dark = theme == "dark", prefs = ui_prefs }',
-         '''local editor = Shell.Shell { source = source, id = did, dark = theme == "dark", prefs = ui_prefs }
+         '''local editor = Shell.Shell { source = source, id = did, labSession = if session then session.id else nil, dark = theme == "dark", prefs = ui_prefs }
                 return require("./tab/board").editor(editor, source, session, theme == "dark")''')])
     patch(root, "tab/dev", [
         ('return Shell.Shell { source = source, id = `lab-window-{c.did}`, dark = is_dark }',

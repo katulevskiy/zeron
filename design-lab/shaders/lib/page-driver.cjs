@@ -45,6 +45,25 @@ async function setupShader(opts) {
   q.value = value;
   resize();
 
+  // select() normally deletes the last program. Retain a bounded set on
+  // live boards so alternating fills don't compile or rebuild the controls
+  // every frame. Texture-backed effects share mutable textures and must
+  // still perform the full setup.
+  const programs = (st.livePrograms ||= new Map());
+  const reusable = opts.liveKey && item.kind === 'Procedural' && !item.src.includes('sampler');
+  if (st.held && program === st.held) program = null;
+  st.held = null;
+  if (reusable && programs.has(opts.liveKey)) {
+    if (program) gl.deleteProgram(program);
+    const saved = programs.get(opts.liveKey);
+    programs.delete(opts.liveKey);
+    programs.set(opts.liveKey, saved);
+    selected = item;
+    program = st.held = saved.program;
+    params = saved.params;
+    return saved.result;
+  }
+
   // Local image input (bytes come from a file the CLI already validated).
   const imageKey = opts.imageB64 ? opts.imageHash : null;
   if (imageKey !== st.imageKey) {
@@ -62,10 +81,16 @@ async function setupShader(opts) {
 
   // Shape / text mask, rebuilt only when it changes (distance transform is slow).
   const shapeKey = opts.shape + '|' + opts.text;
-  if (shapeKey !== st.shapeKey) {
+  if (shapeKey !== st.shapeKey || (opts.glyph && st.glyphText !== opts.text)) {
     $('shape').value = opts.shape;
     $('letters').value = opts.text;
     shape();
+    if (opts.glyph) {
+      const mask = document.createElement('canvas');
+      mask.width = c.width; mask.height = c.height;
+      mask.getContext('2d').drawImage(c, 0, 0);
+      st.glyphText = opts.text; st.glyphMask = mask;
+    }
     st.shapeKey = shapeKey;
   }
 
@@ -136,13 +161,23 @@ async function setupShader(opts) {
   }
   for (const k of Object.keys(overrides)) if (!known.has(k)) errs.push(k + ' is not a uniform of ' + item.id);
   if (errs.length) return { error: 'bad --uniforms: ' + errs.join('; ') };
-  return {
+  const result = {
     error,
     uniforms,
     presetIndex,
     presetName: $('preset').options[presetIndex] ? $('preset').options[presetIndex].text : null,
     canvas: [cv.width, cv.height],
   };
+  if (reusable && !error && program) {
+    if (programs.size >= 12) {
+      const first = programs.keys().next().value;
+      gl.deleteProgram(programs.get(first).program);
+      programs.delete(first);
+    }
+    programs.set(opts.liveKey, { program, params, result });
+    st.held = program;
+  }
+  return result;
 }
 
 // Draws at a given time and returns RGBA bytes (base64) resampled to outW x outH.

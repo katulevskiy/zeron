@@ -110,6 +110,7 @@ async function loop(input, output, deps = {}) {
   let warmUntil = 0;
   const poll = () => imagesOn(provider) ? {images:true,live:true} : {live:true};
   let imaging = null;
+  let baking = null;
   try {
   let job = await exchange(poll());
   for (;;) {
@@ -129,7 +130,17 @@ async function loop(input, output, deps = {}) {
       await exchange(reply);
       job = await exchange(poll());
     } else if (typeof job.ticket === "string") {
-      job = await exchange(await renderReply(job, renderer));
+      // A PNG or GIF can occupy the exporter for seconds. The live
+      // browser is independent, so keep serving the board during export.
+      if (baking) {
+        job = await exchange({ticket:job.ticket, error:"A shader is already rendering."});
+        continue;
+      }
+      baking = renderReply(job, renderer)
+        .then(reply => exchange(reply))
+        .catch(() => {})
+        .finally(() => { baking = null; });
+      job = await exchange(poll());
     } else {
       if (job.idle) await new Promise(r => setTimeout(r, Date.now() < warmUntil ? 12 : idleMs));
       job = await exchange(poll());

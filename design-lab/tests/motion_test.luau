@@ -99,12 +99,12 @@ end
 -- A service whose `live_frame` answers after `delay` ms (or never, when
 -- `hold`), with `reply(id, time)` as the answer.
 local function make_service(U)
-	local S = { calls = {}, delay = 20, hold = false, pending = {} }
+	local S = { calls = {}, delay = 20, hold = false, pending = {}, delays = {} }
 	function S.reply(id, time)
 		return { base64 = `frame:{id}:{time}` }
 	end
 	function S.call(_self, method, args, opts)
-		table.insert(S.calls, { method = method, id = args.id, time = args.time, at = U.t, opts = opts })
+		table.insert(S.calls, { method = method, id = args.id, time = args.time, at = U.t, opts = opts, wait = args.wait, text = args.text, uniforms = args.uniforms })
 		local p = {}
 		function p:after(okf, errf)
 			if S.throw then
@@ -114,7 +114,7 @@ local function make_service(U)
 			if S.hold then
 				table.insert(S.pending, entry)
 			else
-				U.after(S.delay, function()
+				U.after(S.delays[args.id] or S.delay, function()
 					if S.fail_with then
 						errf(S.fail_with)
 					else
@@ -142,6 +142,9 @@ local function make_roots(list)
 		set_key = function(_self, path, v)
 			items[path[1]][path[2]] = v
 			table.insert(R.log, { i = path[1], v = v })
+			if R.on_bump then
+				R.on_bump(path[1])
+			end
 		end,
 	}
 	function R.peek(_self)
@@ -237,8 +240,28 @@ local function rig(Motion, roots_list, opts)
 		}
 		R.items = u
 	end
-	local detach = Motion.attach({ roots = R, view = view, size = size })
-	return { U = U, S = S, R = R, win = win, view = view, size = size, detach = detach }
+	local rg = { U = U, S = S, R = R, win = win, view = view, size = size, drawing = true, draws = 0 }
+	-- (the board draws a bumped item on its next frame, reading its frames)
+	R.on_bump = function(i)
+		U.after(1, function()
+			local r = R.list[i]
+			if not rg.drawing or not r then
+				return
+			end
+			rg.draws += 1
+			Motion.board(function()
+				for _, node in r.nodes do
+					for _, p in node.fill or {} do
+						if p.live then
+							Motion.frame(p.live)
+						end
+					end
+				end
+			end)
+		end)
+	end
+	rg.detach = Motion.attach({ roots = R, view = view, size = size })
+	return rg
 end
 
 local function count(calls, id)
@@ -372,13 +395,19 @@ local function unit(Motion, label)
 		r.detach()
 	end)
 
-	t("a slow renderer is never asked twice", function()
+	t("a slow renderer: at most DEPTH frames ahead, pipelined", function()
 		local r = rig(Motion, { root("s1", 0, 0, { "shader/aurora" }) })
-		r.S.delay = 300
+		r.S.hold = true
 		r.U.advance(3000)
-		local n = count(r.S.calls, "shader/aurora")
-		ok(n <= 11 and n >= 8, `slow renderer: {n}`)
+		eq(#r.S.calls, Motion.DEPTH, "asked ahead")
 		r.detach()
+		local r2 = rig(Motion, { root("s1", 0, 0, { "shader/aurora" }) })
+		r2.S.delay = 300
+		r2.U.advance(3000)
+		local n = count(r2.S.calls, "shader/aurora")
+		ok(n <= 22 and n >= 15, `slow renderer: {n}`)
+		ok(Motion.stats().streams["shader/aurora"].frames >= 14, "frames keep coming")
+		r2.detach()
 	end)
 
 	t("off screen: nothing; panned in: frames", function()
@@ -422,11 +451,11 @@ local function unit(Motion, label)
 		local r = rig(Motion, { root("s1", 0, 0, { "shader/aurora" }) })
 		r.S.delay = 50
 		r.U.advance(1000)
-		local frames = Motion.stats().streams["shader/aurora"].frames
 		-- a request is out; pause before it lands
 		r.S.hold = true
 		r.U.advance(100)
 		Motion.set_playing(false)
+		local frames = Motion.stats().streams["shader/aurora"].frames
 		local paused_time = Motion.elapsed()
 		for _, p in r.S.pending do
 			p.ok(r.S.reply(p.id, p.time))
@@ -522,9 +551,11 @@ local function unit(Motion, label)
 		local r = rig(Motion, { root("s1", 0, 0, { "shader/aurora" }) })
 		r.S.hold = true
 		r.U.advance(Motion.TIMEOUT_MS - 100)
-		eq(#r.S.calls, 1)
-		r.U.advance(1500)
-		eq(#r.S.calls, 2, "asked again after the timeout")
+		eq(#r.S.calls, Motion.DEPTH)
+		ok(r.S.calls[1].opts.timeout * 1000 == Motion.TIMEOUT_MS, "call timeout")
+		ok(r.S.calls[1].wait < Motion.TIMEOUT_MS / 1000, "the service gives up first")
+		r.U.advance(2500)
+		ok(#r.S.calls > Motion.DEPTH, "asked again after the timeout")
 		-- the late answer to the first is ignored
 		local first = r.S.pending[1]
 		first.ok(r.S.reply(first.id, first.time))
@@ -577,6 +608,208 @@ local function unit(Motion, label)
 		r.U.advance(2000)
 		eq(#r.S.calls, 0)
 		d()
+	end)
+
+	t("a lone fast shader plays near FPS, pipelined", function()
+		local r = rig(Motion, { root("s1", 0, 0, { "shader/silk" }) })
+		r.S.delay = 25
+		r.U.advance(5000)
+		local frames = Motion.stats().streams["shader/silk"].frames
+		ok(frames >= 45 * 5, `lone shader: {frames} frames in 5 s`)
+		ok(frames <= Motion.FPS * 5 + 4, `over FPS: {frames}`)
+		eq(Motion.status().state, "playing")
+		r.detach()
+	end)
+
+	t("two live fills at once (silk + color-field): neither starves, one slow", function()
+		local r = rig(Motion, { root("day", 0, 0, { "shader/silk", "shader/color-field" }) })
+		r.S.delays["shader/silk"] = 120
+		r.S.delays["shader/color-field"] = 15
+		r.U.advance(6000)
+		local silk = Motion.stats().streams["shader/silk"].frames
+		local field = Motion.stats().streams["shader/color-field"].frames
+		ok(silk >= 30, `silk starved: {silk}`)
+		ok(field >= 100, `color-field starved: {field}`)
+		ok(field <= Motion.MULTI_FPS * 6 + 4, `color-field over MULTI_FPS: {field}`)
+		-- and the same with variants of one shader (live_key ids)
+		local a = 'shader/silk\nLab\n{"u_a":1}'
+		local b = 'shader/silk\n\n{"u_a":2}'
+		local r2 = rig(Motion, { root("v", 0, 0, { a, b }) })
+		r2.U.advance(3000)
+		ok(count(r2.S.calls, "shader/silk") > 20, "variants asked")
+		local texts = {}
+		for _, c in r2.S.calls do
+			texts[tostring(c.text) .. "|" .. tostring(c.uniforms)] = true
+		end
+		ok(texts['Lab|{"u_a":1}'] and texts['|{"u_a":2}'], "mask and uniforms sent per variant")
+		ok(Motion.stats().streams[a].frames > 10 and Motion.stats().streams[b].frames > 10, "both variants move")
+		r2.detach()
+		r.detach()
+	end)
+
+	t("frames landing out of order: the newest stays", function()
+		local r = rig(Motion, { root("s1", 0, 0, { "shader/aurora" }) })
+		r.S.hold = true
+		r.U.advance(100)
+		eq(#r.S.pending, 2)
+		local first, second = r.S.pending[1], r.S.pending[2]
+		second.ok({ base64 = "frame:new" })
+		r.U.advance(5)
+		first.ok({ base64 = "frame:old" })
+		r.U.advance(5)
+		eq(Motion.stats().streams["shader/aurora"].bitmap.bitmap, "frame:new")
+		r.detach()
+	end)
+
+	t("status: loading until the first frame, then playing; paused", function()
+		local r = rig(Motion, { root("s1", 0, 0, { "shader/aurora" }) })
+		r.S.hold = true
+		r.U.advance(50)
+		eq(Motion.status().state, "loading")
+		eq(Motion.status_word(Motion.status()), "Loading")
+		r.S.hold = false
+		for _, p in r.S.pending do
+			p.ok(r.S.reply(p.id, p.time))
+		end
+		r.S.pending = {}
+		r.U.advance(100)
+		eq(Motion.status().state, "playing")
+		eq(Motion.status_word(Motion.status()), nil)
+		-- the renderer stalls: catching up, not a quiet frozen poster
+		r.S.hold = true
+		r.U.advance(Motion.STALL_MS + 300)
+		eq(Motion.status().state, "loading")
+		eq(Motion.status_word(Motion.status()), "Catching up")
+		Motion.set_playing(false)
+		eq(Motion.status().state, "paused")
+		r.detach()
+	end)
+
+	t("an invalid shader stops asking and says so; Play retries", function()
+		local r = rig(Motion, { root("s1", 0, 0, { "shader/bad.id" }) })
+		r.S.delay = 1
+		function r.S.reply()
+			return { error = "No live shader for shader/bad.id", kind = "invalid" }
+		end
+		r.U.advance(5000)
+		eq(#r.S.calls, 1, "asked once")
+		eq(Motion.status().state, "invalid")
+		eq(Motion.status_word(Motion.status()), "Can't play")
+		eq(Motion.status().message, "No live shader for shader/bad.id")
+		Motion.set_playing(false)
+		Motion.set_playing(true)
+		r.U.advance(100)
+		eq(#r.S.calls, 2, "retried after Play")
+		-- a renderer that keeps failing to draw one turns invalid too
+		function r.S.reply()
+			return { error = "Unable to play this shader", kind = "failed" }
+		end
+		Motion.set_playing(false)
+		Motion.set_playing(true)
+		r.U.advance(20000)
+		eq(Motion.status().state, "invalid")
+		local n = #r.S.calls
+		r.U.advance(10000)
+		eq(#r.S.calls, n, "stopped")
+		r.detach()
+	end)
+
+	t("no renderer: says so, looks again cheaply, recovers by itself", function()
+		local r = rig(Motion, { root("s1", 0, 0, { "shader/aurora" }) })
+		r.S.delay = 1
+		function r.S.reply()
+			return { error = "Start the local renderer", kind = "unavailable" }
+		end
+		r.U.advance(10000)
+		eq(Motion.status().state, "unavailable")
+		eq(Motion.status_word(Motion.status()), "Renderer off")
+		local n = #r.S.calls
+		ok(n >= 4 and n <= 7, `retries: {n}`)
+		function r.S.reply(id, time)
+			return { base64 = `frame:{id}:{time}` }
+		end
+		r.U.advance(Motion.RETRY_MS + 200)
+		eq(Motion.status().state, "playing", "recovered")
+		r.detach()
+	end)
+
+	t("busy, superseded and slow replies are asked again soon, no backoff", function()
+		local r = rig(Motion, { root("s1", 0, 0, { "shader/aurora" }) })
+		r.S.delay = 1
+		local kinds = { "busy", "superseded", "timeout" }
+		local k = 0
+		function r.S.reply()
+			k += 1
+			return { error = "later", kind = kinds[k % 3 + 1] }
+		end
+		r.U.advance(3000)
+		ok(#r.S.calls >= 15, `asked again: {#r.S.calls}`)
+		eq(Motion.stats().streams["shader/aurora"].errors, 0, "not counted as errors")
+		eq(Motion.status().state, "loading")
+		r.detach()
+	end)
+
+	t("a board that stops drawing (background tab) gets a probe rate; drawn again: full rate", function()
+		local r = rig(Motion, { root("s1", 0, 0, { "shader/aurora" }) })
+		r.S.delay = 5
+		r.U.advance(1000)
+		ok(r.draws > 10, "board drew")
+		r.drawing = false
+		r.U.advance(Motion.UNSEEN_MS + 500)
+		ok(Motion.stats().streams["shader/aurora"].unseen, "unseen")
+		local before = #r.S.calls
+		r.U.advance(5000)
+		local m = #r.S.calls - before
+		ok(m <= 5000 / Motion.PROBE_MS + 2, `probe rate: {m}`)
+		eq(Motion.status().state, "playing", "no alarm for a tab in the background")
+		r.drawing = true
+		r.U.advance(Motion.PROBE_MS + 100)
+		before = #r.S.calls
+		r.U.advance(1000)
+		ok(#r.S.calls - before > 30, `full rate again: {#r.S.calls - before}`)
+		r.detach()
+	end)
+
+	t("speed: 1× default, cycles 1 2 4 8 0.5, time continuous, pause unaffected", function()
+		local r = rig(Motion, { root("s1", 0, 0, { "shader/aurora" }) })
+		eq(Motion.speed, 1)
+		eq(Motion.speed_label(Motion.speed), "1×")
+		r.U.advance(1000)
+		local t1 = Motion.elapsed()
+		ok(math.abs(t1 - 1) < 0.01, `1× after 1 s: {t1}`)
+		Motion.cycle_speed()
+		eq(Motion.speed, 2)
+		ok(math.abs(Motion.elapsed() - t1) < 1e-9, "no jump on a switch")
+		r.U.advance(1000)
+		ok(math.abs(Motion.elapsed() - 3) < 0.01, `2×: {Motion.elapsed()}`)
+		local seen = {}
+		for _ = 1, 5 do
+			Motion.cycle_speed()
+			table.insert(seen, Motion.speed_label(Motion.speed))
+		end
+		eq(table.concat(seen, " "), "4× 8× 0.5× 1× 2×")
+		Motion.set_speed(8)
+		local before = Motion.elapsed()
+		r.U.advance(500)
+		ok(math.abs(Motion.elapsed() - before - 4) < 0.01, "8× runs eight times faster")
+		-- frames ask for the scaled time
+		local last = r.S.calls[#r.S.calls]
+		ok(math.abs(last.time - Motion.elapsed()) < 0.6, "frames carry the shader time")
+		-- paused: frozen whatever the speed; play continues from there
+		Motion.set_playing(false)
+		local frozen = Motion.elapsed()
+		Motion.set_speed(0.5)
+		r.U.advance(2000)
+		eq(Motion.elapsed(), frozen, "paused stays frozen")
+		Motion.set_playing(true)
+		r.U.advance(1000)
+		ok(math.abs(Motion.elapsed() - frozen - 0.5) < 0.01, `0.5× after play: {Motion.elapsed() - frozen}`)
+		Motion.set_speed(-1)
+		Motion.set_speed(0)
+		eq(Motion.speed, 0.5, "ignores non-positive speeds")
+		r.detach()
+		Motion.reset()
+		eq(Motion.speed, 1, "reset: 1×")
 	end)
 
 	t("toggle flips playing", function()

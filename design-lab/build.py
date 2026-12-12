@@ -46,7 +46,11 @@ def integrate(root):
          'if not literal and not string.match(v, "^%$%d+%.?%d*$") then\n\t\t\t\tself:problem(node,')])
     patch(root, "engine/webfonts", [
         (("function M.need(", "function M.wanted("), "function M.need() return {}, {} end\n\n")])
+    # Multiple scene requests can race while indexing the same content.
+    # Only the primary-key conflict is benign. Never replace existing bytes.
     patch(root, "engine/images", [
+        (('local there = zeron.db.query("SELECT key FROM images WHERE key = ?', 'return { key = key, mime = mime, w = w'),
+         'zeron.db.exec("INSERT INTO images (key, mime, w, h, size, data, at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(key) DO NOTHING", { key, mime, w or 0, h or 0, size, text, os.time() }):await()\n\t'),
         (("function M.fetch_remote(", "\nreturn M"), "function M.fetch_remote() return {}, {} end\n")])
     patch(root, "engine/icons", [
         (("function M.need(", "function M.used("), '''local local_icons = require("./local_icons")
@@ -137,8 +141,8 @@ serve("import", function(args)'''),
     patch(root, "tab/shell", [
         ('label = "Share link…"', 'label = "Save review copy…"'),
         ('for _, t in TOOLS do\n\t\t\tlocal name, key', 'require("./lab").actions(source, sel_ids, edit, acts)\n        for _, t in TOOLS do\n\t\t\tlocal name, key')])
-    import board_patch, pan_patch, comments_patch, live_patch, font_patch, speed_patch
-    for extension in (board_patch, pan_patch, comments_patch, live_patch, font_patch, speed_patch):
+    import board_patch, pan_patch, comments_patch, live_patch, font_patch, speed_patch, pin_storage_patch, frame_patch, latency_patch, timeline_patch, glyph_patch
+    for extension in (board_patch, pan_patch, comments_patch, live_patch, font_patch, speed_patch, pin_storage_patch, frame_patch, latency_patch, timeline_patch, glyph_patch):
         extension.integrate(root, patch)
     for path in root.rglob("*.luau"):
         if "pack" not in path.parts:
@@ -166,6 +170,8 @@ def manifest(root):
          "Actions list, read (source or examples), preview, create (editable copy, index 1-based, 0 for poster).",
          dict(query="string", kind="string", id="string", action="string", name="string",
               examples="boolean", index="integer", offset="integer", limit="integer"), []),
+        ("design_timeline", "Read animation tracks by did. To replace, pass expected=revision and data as timeline JSON (see design_guide).",
+         dict(did="string", data="string", expected="string"), ["did"]),
         ("design_svg", "Import SVG markup into a new design with editable vector layers.",
          dict(svg="string", name="string"), ["svg"]),
         ("design_generate", "Generate a local image with a configured offline model. Poll the returned ticket with this tool. Supply did for a fill or omit to create a design.",

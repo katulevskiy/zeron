@@ -5,11 +5,18 @@
 -- in a shown window. Frames are transient: decoded Bitmaps here, never the
 -- Design (no edit, no stored picture). Without frames the poster shows.
 --
---   - one request in flight per shader, at most MAX_INFLIGHT in all, taken
---     round robin so every visible shader moves;
---   - FPS while the window is in front, SLOW_FPS behind other windows,
---     none while it is hidden; nothing off screen, nothing unmounted;
---   - one shared clock: Pause freezes every shader on its current frame.
+--   - a lone visible shader asks DEPTH frames ahead (the renderer draws the
+--     next while this one decodes) up to FPS; several share MAX_INFLIGHT
+--     requests round robin at MULTI_FPS each, so every one moves;
+--   - SLOW_FPS behind other windows, DRAG_FPS while the camera moves, none
+--     while hidden; nothing off screen, nothing unmounted;
+--   - a stream whose frames the board stops drawing (a tab in the
+--     background) drops to one frame per PROBE_MS until it is drawn again;
+--   - failures are told apart: an unplayable shader stops until Play (or an
+--     edit), a missing renderer is looked for every RETRY_MS, a busy or slow
+--     one is asked again soon. `M.status()` says which, for the top bar;
+--   - one shared clock at SPEEDS[x] times real time: Pause freezes every
+--     shader on its current frame, a speed change keeps the time continuous.
 --
 -- tab/draw.luau asks `M.frame(id)` while the board draws (`M.board`), so
 -- screenshots, thumbnails and Play keep the stored poster. tab/canvas.luau
@@ -20,17 +27,29 @@
 
 local M = {}
 
-M.FPS = 24 -- in front
+M.FPS = 60 -- a lone shader, in front
+M.MULTI_FPS = 30 -- each, while several show
 M.SLOW_FPS = 12 -- shown, behind another window
-M.MAX_INFLIGHT = 2 -- the renderer is one headless page: more only queues
+M.DRAG_FPS = 8 -- while the camera moves
+M.MAX_INFLIGHT = 3 -- the renderer is one headless page: more only queues
+M.DEPTH = 2 -- frames asked ahead for a lone shader
 M.TIMEOUT_MS = 4000 -- a frame not back by then is given up
+M.WAIT_S = 3 -- the service gives up waiting first (no request outlives us)
 M.IDLE_MS = 400 -- while nothing animates: look again (panned in, edited)
 M.HIDDEN_MS = 1000 -- while the window is hidden
 M.KEEP_MS = 15000 -- an unseen shader's last frame is let go after this
+M.UNSEEN_MS = 1500 -- frames not drawn for this long: the board isn't showing them
+M.PROBE_MS = 1000 -- then one frame this often, until drawn again
+M.STALL_MS = 1500 -- no new frame for this long while playing: catching up
+M.RETRY_MS = 2000 -- no renderer: look again this often
 M.MARGIN = 64 -- screen points around the view that count as visible
 M.KEY = "design-lab.motion.playing"
+M.STATUS_KEY = "design-lab.motion.status"
+M.SPEED_KEY = "design-lab.motion.speed"
+M.SPEEDS = { 1, 2, 4, 8, 0.5 }
 
 M.playing = true
+M.speed = 1
 
 -- What the module runs on: the tab's `ui`, the plugin's service and window.
 -- Tests replace them with `M.use`.
@@ -62,23 +81,30 @@ local function window(): any
 end
 
 local canvases = {} -- attached boards: { roots, view, size }
-local streams = {} -- live id → { id, busy, sent, due, bitmap, errors, used, frames }
+local streams = {} -- live id → stream (see `stream`)
 local board_depth = 0
-local loop_on, loop_gen = false, 0
+local loop_on, loop_gen, wake_at = false, 0, nil
 local seq, bumps, rr = 0, 0, 0
-local epoch, paused_at = nil, nil
+local started, clock, anchor = false, 0, nil -- shader seconds at `anchor` (wall ms; nil: frozen)
 local warned = {}
+local status = { state = "idle", message = nil }
+local states = setmetatable({}, { __mode = "k" }) -- playing, per Toggle
+local status_states = setmetatable({}, { __mode = "k" })
+local speed_states = setmetatable({}, { __mode = "k" })
 
 local function now(): number
 	return the_ui().now()
 end
 
--- Seconds the shaders have run: paused time left out.
+-- Seconds the shaders have run: paused time left out, scaled by the speed.
 function M.elapsed(): number
-	if not epoch then
+	if not started then
 		return 0
 	end
-	return math.max(0, ((paused_at or now()) - epoch) / 1000)
+	if anchor then
+		return math.max(0, clock + (now() - anchor) / 1000 * M.speed)
+	end
+	return clock
 end
 
 -- Which live id a paint url names ("lab:shader/aurora" → "shader/aurora").
@@ -174,11 +200,18 @@ local function in_view(cv: any, inf: any): boolean
 	return sx1 >= -m and sy1 >= -m and sx0 <= sw + m and sy0 <= sh + m
 end
 
+local function roots_of(cv: any): { any }
+	local ok, list = pcall(function(): any
+		return cv.roots:peek()
+	end)
+	return if ok and type(list) == "table" then list else {}
+end
+
 -- Live ids shown now, in a stable order.
 local function shown(): { string }
 	local seen, ids = {}, {}
 	for _, cv in canvases do
-		for _, r in cv.roots:peek() or {} do
+		for _, r in roots_of(cv) do
 			local inf = info(r)
 			if #inf.list > 0 and in_view(cv, inf) then
 				for _, id in inf.list do
@@ -196,12 +229,13 @@ end
 
 -- The board items showing `id` draw again: a value of the item changes,
 -- not the roots (the panels reading the roots stay as they are).
-local function bump(id: string)
+local function bump(s: any)
 	local U = the_ui()
+	local id = s.id
 	local function run()
 		for _, cv in canvases do
 			local items = cv.roots.items
-			local list = cv.roots:peek() or {}
+			local list = roots_of(cv)
 			local shown_items = if items then peek(items) else nil
 			for i, r in list do
 				local inf = info(r)
@@ -218,6 +252,10 @@ local function bump(id: string)
 			end
 		end
 	end
+	-- (the first frame not drawn yet: when the board stops drawing them)
+	if s.pending == nil then
+		s.pending = now()
+	end
 	if U.batch then
 		U.batch(run)
 	else
@@ -225,15 +263,94 @@ local function bump(id: string)
 	end
 end
 
+-- Status ---------------------------------------------------------------------
+
+local LOADING = "Starting the shader"
+local CATCHING = "The renderer is catching up"
+local NO_RENDERER = "Start the local renderer with node design-lab/shaders/worker.cjs"
+
+local function unseen(s: any, t: number): boolean
+	if not s.unseen and s.pending and t - s.pending > M.UNSEEN_MS then
+		s.unseen = true
+	end
+	return s.unseen == true
+end
+
+-- What the top bar says: playing, paused, loading (no frame yet or none
+-- lately), unavailable (no renderer) or invalid (a shader can't play).
+local RANK = { playing = 0, loading = 1, unavailable = 2, invalid = 3 }
+local function summarize(ids: { string }, t: number): (string, string?)
+	if not M.playing then
+		return "paused", nil
+	end
+	local state, message = "playing", nil
+	local function worse(st: string, msg: string?)
+		if RANK[st] > RANK[state] then
+			state, message = st, msg
+		end
+	end
+	for _, id in ids do
+		local s = streams[id]
+		if s then
+			if s.kind == "invalid" then
+				worse("invalid", s.message)
+			elseif s.kind == "unavailable" then
+				worse("unavailable", s.message or NO_RENDERER)
+			elseif s.frames == 0 then
+				worse("loading", LOADING)
+			elseif s.got_at and t - s.got_at > M.STALL_MS and not s.unseen then
+				worse("loading", CATCHING)
+			end
+		else
+			worse("loading", LOADING)
+		end
+	end
+	if #ids == 0 then
+		state = "idle"
+	end
+	return state, message
+end
+
+local function publish(state: string, message: string?)
+	if status.state == state and status.message == message then
+		return
+	end
+	status = { state = state, message = message }
+	for st in status_states do
+		pcall(function()
+			st:set(status)
+		end)
+	end
+end
+
 -- Frames ---------------------------------------------------------------------
 
+-- A failed request: `why` is the service's reply ({error, kind}) or a
+-- transport or decode error.
 local function fail(s: any, why: any)
-	s.busy = nil
-	s.errors += 1
-	s.due = now() + math.min(30000, 250 * 2 ^ s.errors)
-	if s.errors >= 3 and not warned[s.id] then
+	local t = now()
+	local kind = if type(why) == "table" then why.kind else nil
+	local message = if type(why) == "table" then tostring(why.error or "no frame") else tostring(why)
+	if kind == "invalid" then
+		s.kind, s.message, s.due = "invalid", message, math.huge
+	elseif kind == "unavailable" then
+		s.kind, s.message, s.due = "unavailable", message, t + M.RETRY_MS
+	elseif kind == "superseded" then
+		s.due = t
+	elseif kind == "busy" or kind == "timeout" then
+		s.due = t + (if kind == "busy" then 250 else 100)
+	else
+		s.errors += 1
+		s.due = t + math.min(5000, 250 * 2 ^ s.errors)
+		if kind == "failed" and s.errors >= 3 then
+			s.kind, s.message, s.due = "invalid", "Unable to play this shader", math.huge
+		elseif s.errors >= 4 then
+			s.kind, s.message = "unavailable", message
+		end
+	end
+	if (s.kind or s.errors >= 3) and not warned[s.id] then
 		warned[s.id] = true
-		print(`design-lab: live {s.id:match("^[^\n]+")}: {tostring(why)}`)
+		print(`design-lab: live {s.id:match("^[^\n]+")}: {message}`)
 	end
 end
 
@@ -241,47 +358,76 @@ end
 -- moving, but decode fewer textures until input settles.
 local movingUntil = 0
 function M.interact()
-    if loop_on and next(streams) then movingUntil = now() + 100 end
+	if loop_on and next(streams) then
+		movingUntil = now() + 100
+	end
 end
 
-local function request(s: any, interval: number)
+local poke: () -> ()
+
+local function request(s: any, interval: number, t: number)
 	local U = the_ui()
 	seq += 1
 	local mine = seq
-	local t = now()
-	s.busy, s.sent, s.due = mine, t, t + (if t < movingUntil then math.max(125, interval) else interval)
+	s.req_n += 1
+	local n = s.req_n
+	s.inflight[mine] = t
+	s.busy_n += 1
+	s.sent, s.due = t, t + interval
 	local function current(): boolean
-		return s.busy == mine and streams[s.id] == s
+		return s.inflight[mine] ~= nil and streams[s.id] == s
+	end
+	local function finish()
+		if s.inflight[mine] then
+			s.inflight[mine] = nil
+			s.busy_n -= 1
+		end
 	end
 	local ok, err = pcall(function()
 		local base, mask, values = string.match(s.id, "^([^\n]+)\n([^\n]*)\n(.+)$")
-		service():call("live_frame", { id = base or s.id, text = mask, uniforms = values, time = M.elapsed() }, { timeout = M.TIMEOUT_MS / 1000 }):after(function(r: any)
+		local args = { id = base or s.id, text = mask, uniforms = values, time = M.elapsed(), wait = M.WAIT_S }
+		service():call("live_frame", args, { timeout = M.TIMEOUT_MS / 1000 }):after(function(r: any)
 			if not current() then
 				return
 			end
 			if type(r) ~= "table" or type(r.base64) ~= "string" or r.base64 == "" then
-				fail(s, if type(r) == "table" and r.error then r.error else "no frame")
+				finish()
+				fail(s, if type(r) == "table" and r.error then r else "no frame")
+				poke()
 				return
 			end
+			local rtt = now() - t
+			s.rtt = if s.rtt then s.rtt * 0.7 + rtt * 0.3 else rtt
 			U.decode_image(r.base64):after(function(bitmap: any)
 				if not current() then
 					return
 				end
-				s.busy, s.errors, s.bitmap = nil, 0, bitmap
-				s.frames += 1
-				bump(s.id)
+				finish()
+				s.errors, s.kind, s.message = 0, nil, nil
+				-- (asked ahead, frames can land out of order: keep the newest)
+				if n > s.shown_n then
+					s.shown_n, s.bitmap = n, bitmap
+					s.frames += 1
+					s.got_at = now()
+					bump(s)
+				end
+				poke()
 			end, function(e: any)
 				if current() then
+					finish()
 					fail(s, e)
 				end
 			end)
 		end, function(e: any)
 			if current() then
+				finish()
 				fail(s, e)
+				poke()
 			end
 		end)
 	end)
 	if not ok then
+		finish()
 		fail(s, err)
 	end
 end
@@ -289,7 +435,26 @@ end
 local function stream(id: string): any
 	local s = streams[id]
 	if not s then
-		s = { id = id, busy = nil, sent = 0, due = 0, bitmap = nil, errors = 0, used = now(), frames = 0 }
+		s = {
+			id = id,
+			inflight = {}, -- request → when it went
+			busy_n = 0,
+			sent = 0,
+			due = 0,
+			bitmap = nil,
+			req_n = 0, -- requests made, in order
+			shown_n = 0, -- the request whose frame shows
+			errors = 0,
+			kind = nil, -- "invalid" | "unavailable" while failing
+			message = nil,
+			used = now(),
+			frames = 0,
+			drawn = 0,
+			got_at = nil,
+			pending = nil, -- the first frame bumped but not drawn yet
+			unseen = false,
+			rtt = nil,
+		}
 		streams[id] = s
 	end
 	return s
@@ -297,7 +462,7 @@ end
 
 local function let_go(t: number)
 	for id, s in streams do
-		if not s.busy and t - s.used > M.KEEP_MS then
+		if s.busy_n == 0 and t - s.used > M.KEEP_MS then
 			streams[id] = nil
 		end
 	end
@@ -308,9 +473,12 @@ end
 local tick: () -> ()
 
 local function schedule(ms: number)
+	loop_gen += 1
 	local g = loop_gen
+	wake_at = now() + ms
 	the_ui().after(ms, function()
 		if g == loop_gen and loop_on then
+			wake_at = nil
 			tick()
 		end
 	end)
@@ -319,6 +487,14 @@ end
 local function stop()
 	loop_gen += 1
 	loop_on = false
+	wake_at = nil
+end
+
+-- A frame landed or failed: look again now rather than at the next wake.
+function poke()
+	if loop_on and wake_at and wake_at > now() + 1 then
+		schedule(0)
+	end
 end
 
 function tick()
@@ -328,6 +504,16 @@ function tick()
 		return
 	end
 	local t = now()
+	-- (a call the transport never answered)
+	for _, s in streams do
+		for mine, at in s.inflight do
+			if t - at > M.TIMEOUT_MS + 500 then
+				s.inflight[mine] = nil
+				s.busy_n -= 1
+				fail(s, "timed out")
+			end
+		end
+	end
 	local w = window()
 	if w.shown == false then
 		schedule(M.HIDDEN_MS)
@@ -336,36 +522,53 @@ function tick()
 	local ids = shown()
 	if #ids == 0 then
 		let_go(t)
+		publish(summarize(ids, t))
 		schedule(M.IDLE_MS)
 		return
 	end
-	local interval = 1000 / (if w.active == false then M.SLOW_FPS else M.FPS)
+	local n = #ids
+	local moving = t < movingUntil
+	local behind = w.active == false
+	local fps = if behind then M.SLOW_FPS elseif moving then M.DRAG_FPS elseif n == 1 then M.FPS else M.MULTI_FPS
+	local base = 1000 / fps
+	local ahead = if n == 1 and not moving and not behind then M.DEPTH else 1
 	local busy = 0
 	for _, s in streams do
-		if s.busy and t - s.sent > M.TIMEOUT_MS then
-			fail(s, "timed out")
-		end
-		if s.busy then
-			busy += 1
-		end
+		busy += s.busy_n
 	end
-	local n = #ids
+	local wake = t + M.IDLE_MS
 	local last = nil
 	for k = 1, n do
 		local at = (rr + k - 1) % n + 1
 		local s = stream(ids[at])
 		s.used = t
-		if busy < M.MAX_INFLIGHT and not s.busy and t >= s.due then
-			request(s, interval)
+		local interval, depth = base, ahead
+		if unseen(s, t) then
+			interval, depth = math.max(base, M.PROBE_MS), 1
+		end
+		if s.errors > 0 or s.kind then
+			depth = 1
+		end
+		if busy < M.MAX_INFLIGHT and s.busy_n < depth and t >= s.due then
+			request(s, interval, t)
 			busy += 1
 			last = at
+		end
+		if s.busy_n < depth then
+			wake = math.min(wake, s.due)
+		end
+		for _, sent_at in s.inflight do
+			wake = math.min(wake, sent_at + M.TIMEOUT_MS + 501)
 		end
 	end
 	if last then
 		rr = last
 	end
 	let_go(t)
-	schedule(math.max(8, interval / 2))
+	publish(summarize(ids, t))
+	if loop_on then
+		schedule(math.clamp(wake - t, 4, M.IDLE_MS))
+	end
 end
 
 local function kick()
@@ -373,7 +576,6 @@ local function kick()
 		return
 	end
 	loop_on = true
-	loop_gen += 1
 	schedule(0)
 end
 
@@ -385,7 +587,15 @@ function M.frame(id: string): any
 		return nil
 	end
 	local s = streams[id]
-	return if s then s.bitmap else nil
+	if not s then
+		return nil
+	end
+	if s.bitmap ~= nil then
+		-- (drawn: the board shows this stream)
+		s.drawn += 1
+		s.pending, s.unseen = nil, false
+	end
+	return s.bitmap
 end
 
 -- Runs a board's drawing (`fn(...)`) with live frames.
@@ -403,11 +613,9 @@ end
 function M.attach(cv: any): () -> ()
 	local entry = { roots = cv.roots, view = cv.view, size = cv.size }
 	table.insert(canvases, entry)
-	if not epoch then
-		epoch = now()
-		if not M.playing then
-			paused_at = epoch
-		end
+	if not started then
+		started, clock = true, 0
+		anchor = if M.playing then now() else nil
 	end
 	kick()
 	return function()
@@ -418,11 +626,20 @@ function M.attach(cv: any): () -> ()
 		if #canvases == 0 then
 			stop()
 			table.clear(streams)
+			publish("idle", nil)
 		end
 	end
 end
 
-local states = setmetatable({}, { __mode = "k" })
+-- Asks every shader again now: what failed (a shader that couldn't play, a
+-- renderer that wasn't there) is tried afresh.
+local function retry()
+	for _, s in streams do
+		s.due, s.errors, s.kind, s.message = 0, 0, nil, nil
+		s.pending, s.unseen = nil, false
+	end
+	table.clear(warned)
+end
 
 function M.set_playing(on: boolean)
 	if on == M.playing then
@@ -430,24 +647,29 @@ function M.set_playing(on: boolean)
 	end
 	M.playing = on
 	if not on then
-		paused_at = if epoch then now() else nil
+		if started then
+			clock = M.elapsed()
+		end
+		anchor = nil
 		stop()
 		-- (a frame asked for before the pause would move the picture on)
 		for _, s in streams do
-			s.busy = nil
+			table.clear(s.inflight)
+			s.busy_n = 0
 		end
+		publish("paused", nil)
 	else
-		if epoch and paused_at then
-			epoch += now() - paused_at
+		if started then
+			anchor = now()
 		end
-		paused_at = nil
-		for _, s in streams do
-			s.due = 0
-		end
+		retry()
+		publish("loading", nil)
 		kick()
 	end
 	for st in states do
-		st:set(on)
+		pcall(function()
+			st:set(on)
+		end)
 	end
 end
 
@@ -455,13 +677,81 @@ function M.toggle()
 	M.set_playing(not M.playing)
 end
 
+-- The clock's speed (one of SPEEDS, or any positive number): the shader time
+-- carries on from where it is, paused or not.
+function M.set_speed(x: number)
+	x = tonumber(x) or 1
+	if x <= 0 or x ~= x or x == M.speed then
+		return
+	end
+	if anchor then
+		clock = M.elapsed()
+		anchor = now()
+	end
+	M.speed = x
+	-- (the next frame at the new speed comes at once)
+	for _, s in streams do
+		if s.kind == nil and s.errors == 0 then
+			s.due = 0
+		end
+	end
+	if loop_on then
+		poke()
+	end
+	for st in speed_states do
+		pcall(function()
+			st:set(x)
+		end)
+	end
+end
+
+-- 1× → 2× → 4× → 8× → 0.5× → 1×.
+function M.cycle_speed()
+	local i = table.find(M.SPEEDS, M.speed) or 0
+	M.set_speed(M.SPEEDS[i % #M.SPEEDS + 1])
+end
+
+local function speed_label(x: number): string
+	if x == math.floor(x) then
+		return `{math.floor(x)}×`
+	end
+	return `{x}×`
+end
+M.speed_label = speed_label
+
+-- { state, message }: "idle" (nothing live shows), "playing", "paused",
+-- "loading" (no frame yet, or none lately), "unavailable" (no renderer) or
+-- "invalid" (a shader can't play: Pause then Play tries again).
+function M.status(): any
+	return status
+end
+
 -- What tests and the status of a board read.
 function M.stats(): any
 	local list = {}
 	for id, s in streams do
-		list[id] = { frames = s.frames, busy = s.busy ~= nil, errors = s.errors, bitmap = s.bitmap }
+		list[id] = {
+			frames = s.frames,
+			busy = s.busy_n > 0,
+			inflight = s.busy_n,
+			errors = s.errors,
+			bitmap = s.bitmap,
+			kind = s.kind,
+			message = s.message,
+			drawn = s.drawn,
+			unseen = s.unseen,
+			rtt = s.rtt,
+		}
 	end
-	return { streams = list, canvases = #canvases, looping = loop_on, bumps = bumps, elapsed = M.elapsed() }
+	return {
+		streams = list,
+		canvases = #canvases,
+		looping = loop_on,
+		bumps = bumps,
+		elapsed = M.elapsed(),
+		speed = M.speed,
+		status = status,
+	}
 end
 
 -- Tests: `M.use({ ui, service = fn, window = fn })`, `M.reset()`.
@@ -475,16 +765,35 @@ function M.reset()
 	table.clear(warned)
 	board_depth, seq, bumps, rr = 0, 0, 0, 0
 	movingUntil = 0
-	epoch, paused_at = nil, nil
+	started, clock, anchor = false, 0, nil
+	status = { state = "idle", message = nil }
 	M.playing = true
+	M.speed = 1
 end
 
--- The top bar's button (32, as its neighbours), only while the Design has a
--- live fill: pause or play every shader.
+-- The top bar's controls (32 high, as their neighbours), only while the
+-- Design has a live fill: what playback is doing when it isn't simply
+-- playing, the speed, and pause or play every shader (Play retries).
 local ICONS = {
 	on = '<circle cx="12" cy="12" r="9"/><path d="M10 9v6M14 9v6"/>',
 	off = '<circle cx="12" cy="12" r="9"/><path d="M10 8.5v7l5.5-3.5z"/>',
 }
+local WORDS = {
+	loading = "Catching up",
+	unavailable = "Renderer off",
+	invalid = "Can't play",
+}
+
+-- The short word for a status, or nil while it plays (or is paused).
+function M.status_word(st: any): string?
+	if type(st) ~= "table" then
+		return nil
+	end
+	if st.state == "loading" and st.message == LOADING then
+		return "Loading"
+	end
+	return WORDS[st.state]
+end
 
 function M.Toggle(L: any, source: any, Kit: any): any
 	local U = require("./pointer").ui
@@ -493,12 +802,23 @@ function M.Toggle(L: any, source: any, Kit: any): any
 	if st:peek() ~= M.playing then
 		st:set(M.playing)
 	end
+	local stat = U.state(M.STATUS_KEY, status)
+	status_states[stat] = true
+	stat:set(status)
+	local sp = U.state(M.SPEED_KEY, M.speed)
+	speed_states[sp] = true
+	if sp:peek() ~= M.speed then
+		sp:set(M.speed)
+	end
+	local function tip(label: string): any
+		return if Kit and Kit.tip then Kit.tip(L, label) else label
+	end
 	local function button(which: string): any
 		local label = if which == "on" then "Pause shaders" else "Play shaders"
 		return U.button {
 			id = "motion-toggle",
 			label = label,
-			tooltip = if Kit and Kit.tip then Kit.tip(L, label) else label,
+			tooltip = tip(label),
 			tooltip_placement = { side = "bottom", align = "end", offset = 8 },
 			w = 32,
 			h = 32,
@@ -523,12 +843,65 @@ function M.Toggle(L: any, source: any, Kit: any): any
 			},
 		}
 	end
+	-- What playback is doing, when it isn't simply playing.
+	local function word(w: string): any
+		if w == "" then
+			return U.div {}
+		end
+		local s = stat:peek()
+		local message = if readable(s) then s.message else nil
+		return U.div {
+			id = "motion-status",
+			px = 6,
+			h = 32,
+			items = "center",
+			tooltip = if type(message) == "string" then tip(message) else nil,
+			tooltip_placement = { side = "bottom", align = "end", offset = 8 },
+			U.text { w, text_size = 12, color = if w == "Catching up" or w == "Loading" then L.muted else (L.danger or L.muted) },
+		}
+	end
+	local speed_button = U.button {
+		id = "motion-speed",
+		label = "Shader speed",
+		tooltip = tip("Shader speed"),
+		tooltip_placement = { side = "bottom", align = "end", offset = 8 },
+		min_w = 32,
+		h = 32,
+		px = 6,
+		rounded = 8,
+		border = 0,
+		items = "center",
+		justify = "center",
+		focus = { outline = 0 },
+		color = L.muted,
+		bg = "#00000000",
+		hover = { bg = L.hover },
+		on_click = function()
+			M.cycle_speed()
+		end,
+		U.text {
+			function(): string
+				return speed_label(tonumber(sp:get()) or 1)
+			end,
+			text_size = 12,
+			color = L.muted,
+		},
+	}
 	return U.show(function(): boolean
 		return M.has_live(source.roots:get())
 	end, U.component(function(): any
-		return U.presence(function(): string
-			return if st:get() then "on" else "off"
-		end, button, { direction = "row", items = "center", shrink = 0 })
+		return U.row {
+			items = "center",
+			shrink = 0,
+			U.presence(function(): string
+				local s = stat:get()
+				return (if readable(s) then M.status_word({ state = s.state, message = s.message }) else nil) or ""
+			end, word, { direction = "row", items = "center", shrink = 0 }),
+			speed_button,
+			U.presence(function(): string
+				return if st:get() then "on" else "off"
+			end, button, { direction = "row", items = "center", shrink = 0 }),
+		}
 	end))
 end
 

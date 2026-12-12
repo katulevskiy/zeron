@@ -18,6 +18,8 @@ def build():
         screens = tmp / "screens"
         shutil.copyfile(HERE / "desktop.luau", screens / "panel/board.luau")
 
+        shutil.copyfile(HERE / "feedback.luau", screens / "panel/feedback.luau")
+
         def patch(path, before, after):
             f = screens / (path + ".luau")
             text = f.read_text()
@@ -28,6 +30,13 @@ def build():
         panel = "panel/init"
         patch(panel, 'local state = require("@app/screens/panel/state")',
               'local state = require("@app/screens/panel/state")\nlocal Board = require("@app/screens/panel/board")')
+        patch(panel, 'local page = tab.page\n\tif type(page) == "table" and page.plugin ~= tab.plugin then',
+              """local page = tab.page
+    if tab.plugin == "design-lab" and tab.kind == "design-feedback" then
+        Board.feedback(tab)
+        return
+    end
+    if type(page) == "table" and page.plugin ~= tab.plugin then""")
         patch(panel, 'local k = state.key(session, nil, page)',
               '''local k = if tab.plugin == "design-lab" and page and page.id == "workspace"
         then (route_key() or state.NO_PROJECT) else state.key(session, nil, page)
@@ -52,6 +61,15 @@ def build():
         # Copy only the foreground board across New Chat -> actual session.
         # The project can still keep its own independent collection of tabs.
         composer = "chat/composer"
+        patch(composer, 'local warm = Warm.bind {', """local feedback = require("@app/screens/panel/feedback")
+    feedback.bind(function()
+        if session_id:peek() or where.blocked:peek() or not model:peek() then return nil end
+        return where.plan(), {
+            model=model:peek(), effort=effort:peek(), fast=fast:peek(), options=options:peek(),
+            access=access:peek(), plan=plan:peek(), checkout=checkout:peek(),
+        }
+    end)
+    local warm = Warm.bind {""")
         patch(composer, 'local typed, carried, raw_draft, raw_atoms = shared.take()',
               '''local Board = require("@app/screens/panel/board")
         local activeBoard = if not session_id:peek() then Board.foreground() else nil
