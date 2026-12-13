@@ -13,6 +13,28 @@ def edits(source):
         return source[i:source.index(end, i)]
 
     return [
+        ("                        .min_by_key(|(_, l)| l.used)",
+         """                        // First discard work that hasn't produced any pixels.
+                        // During a fast reversal several newer levels may still be empty.
+                        .min_by_key(|(_, l)| (!l.tiles.is_empty(), l.used))"""),
+        ("        p.viewport = viewport;", """        let previous = p.viewport;
+        // Drop speculative density work when zoom samples are already late.
+        // Keep the native three-worker ceiling to leave CPU for presentation.
+        let forecast = if !redrawn && !rescaled && !wait && now.duration_since(p.zoom.1) < EXACT_AFTER {
+            predicted_zoom(previous, view, width, height)
+        } else { None };
+        p.viewport = viewport;"""),
+        ("                ring.sort_by(|a, b| distance(a).total_cmp(&distance(b)));", """                // Lead the pan by two frames, at most one ring.
+                let score = |cell: &(i32, i32)| {
+                    let lead = |k: usize| ((previous[k] - viewport[k]) * scale * 2.)
+                        .clamp(-TILE as f32, TILE as f32);
+                    let f = [cell.0 as f32 * TILE as f32, cell.1 as f32 * TILE as f32];
+                    if previous[5] != view.scale || wait { return distance(cell); }
+                    distance(cell) - 2. * (f[0]*lead(3) + f[1]*lead(4))
+                };
+                ring.sort_by(|a, b| score(a).total_cmp(&score(b)));"""),
+        ("            // Those no longer wanted, if not begun, go.",
+         (HERE/"predict.rs").read_text() + "            // Those no longer wanted, if not begun, go."),
         ('/// A tile: its level\'s zoom (bits), column and row.',
          (HERE / 'lod.rs').read_text() + '\n/// A tile: its level\'s zoom (bits), column and row.'),
         ('const TEXTURE_FRAMES: u8 = 8;', 'const TEXTURE_FRAMES: u8 = 24;'),
@@ -149,7 +171,11 @@ def renderer(source):
         raise ValueError("Review atlas padding in zoom_filter.wgsl")
     return [(before, before.replace("options: [item.effects.edge_fade, 2., 0., 0.],",
         """options: [item.effects.edge_fade, if !placement.scaled { 2. }
-                    else if slot.is_some() { 4. } else { 3. }, 0., 0.],"""))]
+                    else if slot.is_some() {
+                        // Encode source texels per screen pixel above 4 for minification.
+                        let texels = placement.uv[2] * canvas::TILE_SIZE.0 as f32;
+                        4. + (texels / (rect[2] * self.scale) - 1.3).clamp(0., 2.7)
+                    } else { 3. }, 0., 0.],"""))]
 
 
 FILTER = [

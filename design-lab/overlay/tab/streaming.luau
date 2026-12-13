@@ -10,14 +10,84 @@ function M.watch(roots,view,size)
     views[target] = true
     return function() views[target] = nil end
 end
-function M.moved(force)
-    if wake and (force or not dormant) then wake() end
-end
-
 local function camera(target)
     local v,s = target.view:peek(),target.size:peek()
     if not v or not s or s.w<=0 or s.h<=0 or v.zoom<=0 then return nil end
     return {x=v.x, y=v.y, z=v.zoom, w=s.w, h=s.h}
+end
+
+-- Prediction. Each view's board-space rect is sampled on camera changes; its
+-- edges get a smoothed velocity, so a pan moves all four edges together and a
+-- zoom out pushes them apart around whatever anchor the gesture uses.
+M.clock = function() return if os.clock then os.clock() else 0 end
+local HORIZON = 0.35 -- seconds of travel to fetch ahead of
+local STALE = 0.2 -- no camera change for this long: the camera stopped
+type Edges = {l: number, t: number, r: number, b: number}
+type Sample = Edges & {at: number}
+local function rect(v): Sample
+    return {l=-v.x/v.z, t=-v.y/v.z, r=(v.w-v.x)/v.z, b=(v.h-v.y)/v.z, at=0}
+end
+-- A reversal discards the old direction instead of averaging into it.
+local function smooth(prev: number, inst: number): number
+    return if prev*inst<=0 then inst else prev*0.5+inst*0.5
+end
+local function sample(target: any, now: number)
+    local v = camera(target)
+    if not v then
+        target.last,target.vel=nil,nil
+        return
+    end
+    local cur: Sample, last: Sample? = rect(v),target.last
+    if last and now<=last.at then
+        -- Same instant: keep the newest position, keep the old velocity.
+        cur.at=last.at
+        target.last=cur
+        return
+    end
+    cur.at=now
+    target.last=cur
+    if not last or now-last.at>STALE then
+        target.vel=nil
+        return
+    end
+    local dt = now-last.at
+    local old: Edges = target.vel or {l=0,t=0,r=0,b=0}
+    target.vel = {
+        l=smooth(old.l,(cur.l-last.l)/dt), t=smooth(old.t,(cur.t-last.t)/dt),
+        r=smooth(old.r,(cur.r-last.r)/dt), b=smooth(old.b,(cur.b-last.b)/dt),
+    }
+end
+-- The region the camera sweeps over the next HORIZON, current view included,
+-- or nil when the camera is still. Travel is capped at one view per edge.
+local function ahead(target: any, now: number): (Edges?, number)
+    local last: Sample?, vel: Edges? = target.last,target.vel
+    if not last or not vel or now-last.at>STALE then return nil,0 end
+    local w,h = last.r-last.l,last.b-last.t
+    local dl = math.clamp(vel.l*HORIZON,-w,w)
+    local dr = math.clamp(vel.r*HORIZON,-w,w)
+    local dt = math.clamp(vel.t*HORIZON,-h,h)
+    local db = math.clamp(vel.b*HORIZON,-h,h)
+    local travel = math.max(math.abs(dl),math.abs(dr),math.abs(dt),math.abs(db))
+    if travel<=1e-6*math.max(w,h) then return nil,0 end
+    return {
+        l=math.min(last.l,last.l+dl), t=math.min(last.t,last.t+dt),
+        r=math.max(last.r,last.r+dr), b=math.max(last.b,last.b+db),
+    },travel
+end
+-- Speculative rank (1.5..1.9) for a box the camera is about to reveal,
+-- sooner first; nil when it is outside the swept region.
+local function predicted(target: any, now: number, x: number, y: number, w: number, h: number): number?
+    local s,travel = ahead(target,now)
+    if not s or x>s.r or y>s.b or x+w<s.l or y+h<s.t then return nil end
+    local c: Sample = target.last
+    local d = math.max(0,c.l-(x+w),x-c.r,c.t-(y+h),y-c.b)
+    return 1.5+0.4*(1-math.min(1,d/travel))
+end
+
+function M.moved(force)
+    local now = M.clock()
+    for target in views do sample(target,now) end
+    if wake and (force or not dormant) then wake() end
 end
 
 -- Prefer the part of a large screen under the camera, then the near edge.
@@ -34,13 +104,18 @@ end
 
 function M.order(roots, ids)
     local rank = {}
+    local now = M.clock()
     for target in views do
         if target.roots~=roots then continue end
         local v = camera(target)
         if not v then continue end
         for _,root in roots:peek() do
             local p = root.pending
-            if p then rank[root.id] = math.max(rank[root.id] or 0,score(v,p[2],p[3],p[4],p[5])) end
+            if p then
+                local r = score(v,p[2],p[3],p[4],p[5])
+                if r<2 then r=math.max(r,predicted(target,now,p[2],p[3],p[4],p[5]) or 0) end
+                rank[root.id] = math.max(rank[root.id] or 0,r)
+            end
         end
     end
     if not next(rank) then return ids end
@@ -94,9 +169,13 @@ local function large(key: string)
     return key:sub(1,3)=="p1-" and (tonumber(key:sub(20),16) or 0)>=512*1024
 end
 
+-- Visible work may use every slot; speculative work (rank below 2) never takes
+-- the last one, so a newly visible picture always starts at once.
+local SLOTS, GUESSES = 3, 2
 function M.queue(ui: any, draw: any, done: (string) -> ()): (string) -> ()
     local big=false
     local jobs, running, sequence, scheduled = {},0,0,false
+    local guessing=0
     local function add(key,force)
         if draw.images[key]~=nil then return end
         if not jobs[key] then
@@ -107,7 +186,7 @@ function M.queue(ui: any, draw: any, done: (string) -> ()): (string) -> ()
     end
     local pump
     local function schedule()
-        if scheduled or running>=3 then return end
+        if scheduled or running>=SLOTS then return end
         scheduled=true
         ui.after(0,function()
             scheduled=false
@@ -117,6 +196,8 @@ function M.queue(ui: any, draw: any, done: (string) -> ()): (string) -> ()
     wake=schedule
     local function launch(j)
         running+=1
+        j.guess=j.rank<2 and not j.force
+        if j.guess then guessing+=1 end
         j.big=large(j.key)
         if j.big then big=true end
         j.started=true
@@ -126,6 +207,7 @@ function M.queue(ui: any, draw: any, done: (string) -> ()): (string) -> ()
             if finished then return end
             finished=true
             running-=1
+            if j.guess then guessing-=1 end
             if j.big then big=false end
             if not bitmap and j.tries<3 then
                 ui.after(160*j.tries,function()
@@ -155,15 +237,20 @@ function M.queue(ui: any, draw: any, done: (string) -> ()): (string) -> ()
     function pump()
         if not draw.fetch then return end
         dormant=true
+        local now = M.clock()
         for _,j in jobs do j.rank=nil end
         for target in views do
             local v = camera(target)
+            if v and not target.last then sample(target,now) end
             for _,root in target.roots:peek() do
                 for _,pic in pictures(root) do
                     if draw.images[pic.key]~=nil then continue end
                     dormant=false
                     local b=pic.box
                     local rank=if b then score(v,b.x,b.y,b.w,b.h) else 1
+                    if b and v and rank<2 then
+                        rank=math.max(rank,predicted(target,now,b.x,b.y,b.w,b.h) or 0)
+                    end
                     if rank==0 then continue end
                     add(pic.key,false)
                     local j=jobs[pic.key]
@@ -181,7 +268,13 @@ function M.queue(ui: any, draw: any, done: (string) -> ()): (string) -> ()
             return if a.rank==b.rank then a.seq<b.seq else a.rank>b.rank
         end)
         for _,j in pending do
-            if running>=3 or (j.rank==1 and running>=1) then break end
+            if running>=SLOTS or (j.rank<=1 and running>=1) then break end
+            if j.rank<2 then
+                -- Ranks are sorted: nothing visible is left to start.
+                if running>=SLOTS-1 or guessing>=GUESSES then break end
+                -- A guess never claims the single large-image lane.
+                if j.rank>1 and large(j.key) then continue end
+            end
             if big and large(j.key) then continue end
             launch(j)
         end

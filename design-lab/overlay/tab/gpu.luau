@@ -245,7 +245,28 @@ end
 
 -- Each boundary splits the retained display list. A track gets a group
 -- containing its artwork AND its shader planes, in their original order.
-local function plan(list, cache, ready, speed, tracks)
+-- The compositor needs tracks on screens intersecting the viewport.
+-- Membership changes only at a screen boundary, never per animation tick.
+-- Keep overflowing and transformed screens eligible conservatively.
+local function visible_screens(list, spec)
+	if type(spec.w) ~= "function" or type(spec.h) ~= "function" then return nil, "" end
+	local v, w, h = spec.view:get(), spec.w(), spec.h()
+	if not v or w <= 0 or h <= 0 then return nil, "" end
+	local selected, ids = {}, {}
+	for i, root in list do
+		local it = root.nodes and root.nodes[1]
+		local b = it and it.box
+		if not b or it.xf or not it.clip or
+			(b.x*v.zoom+v.x < w+32 and (b.x+b.w)*v.zoom+v.x > -32
+			and b.y*v.zoom+v.y < h+32 and (b.y+b.h)*v.zoom+v.y > -32) then
+			selected[root.id] = true
+			table.insert(ids, tostring(i))
+		end
+	end
+	return selected, table.concat(ids, ",")
+end
+
+local function plan(list, cache, ready, speed, tracks, visible)
 	local effects, ranges, active, skipped = {}, {}, {}, {}
 	local paints, groups = 0, 0
 	local streamed, moving = {}, {}
@@ -260,13 +281,21 @@ local function plan(list, cache, ready, speed, tracks)
 			local clip = up and up.clip
 			local hidden = it.hidden or (up and up.hidden)
 			local b = it.box
-			if tracks and tracks[it.id] and not hidden then
+			if tracks and tracks[it.id] and not hidden and (not visible or visible[root.id] or i == 1) then
 				-- A nested pose or transformed ancestor needs the precise
 				-- affine stack in the editor's original drawing path.
-				if group or groups >= 4 or it.xf or (up and up.complex) then
+				if group or groups >= 24 or (up and up.complex) then
 					return
 				end
-				group = { first = #effects + 1, start = it.id, box = b, clip = clip, last = i + (it.n or 0) }
+				-- A pre-rotated node is already drawn through its local
+				-- transform. Use that same centre for the additional pose.
+				local pivot = b
+				if it.xf then
+					local cx, cy = Draw.apply(Draw.local_map(it), b.w/2, b.h/2)
+					pivot = { x = cx, y = cy, w = 0, h = 0 }
+				end
+				group = { first = #effects + 1, start = it.id, box = pivot, clip = clip,
+					masks = up and up.masks, last = i + (it.n or 0) }
 				groups += 1
 				table.insert(effects, group)
 				clip = nil
@@ -275,12 +304,29 @@ local function plan(list, cache, ready, speed, tracks)
 			range.before[i] = #effects
 			if (it.n or 0) > 0 then
 				local shape = it.shape
-				local shapedClip = it.clip and shape and (shape.k == "ellipse" or (shape.r and (shape.r[1] or 0) > 0))
+				local region = if it.clip then intersection(b, clip) else clip
+				local masks = up and up.masks
+				local complex = it.xf or (up and up.complex)
+				if it.clip and shape then
+					-- Preserve every rounded mask independently. A rectangular
+					-- child may trim just the bottom corners of its parent.
+					local r = shape.r
+					if shape.k == "ellipse" then
+						complex = true
+					elseif r then
+						for _, corner in r do
+							if corner ~= r[1] then complex = true end
+						end
+						if (r[1] or 0) > 0 then
+							masks = { box = b, radius = r[1], outer = masks }
+						end
+					end
+				end
 				parents[it.id] = {
 					op = op,
 					hidden = hidden,
-					complex = it.xf or shapedClip or (up and up.complex),
-					clip = if it.clip then intersection(b, clip) else clip,
+					complex = complex, masks = masks,
+					clip = region,
 				}
 			end
 			for j, p in it.fill or {} do
@@ -454,16 +500,26 @@ local function animated(group, children, view, position)
 	children.top = function()
 		return -top()
 	end
-	return ui.div({
-		absolute = true,
-		left = left,
-		top = top,
-		w = coord(nil, math.max(c.w, 0)),
-		h = coord(nil, math.max(c.h, 0)),
-		overflow = "hidden",
-		pointer_events = "none",
-		ui.div(children),
-	})
+	local function clipped(box, radius, child, parent)
+		return ui.div({
+			absolute = true,
+			left = coord(if parent then nil else "x", box.x - (if parent then parent.x else 0)),
+			top = coord(if parent then nil else "y", box.y - (if parent then parent.y else 0)),
+			w = coord(nil, math.max(box.w, 0)),
+			h = coord(nil, math.max(box.h, 0)),
+			rounded = if radius then coord(nil, radius) else nil,
+			overflow = "hidden",
+			pointer_events = "none",
+			child,
+		})
+	end
+	local mask = group.masks
+	local item = clipped(c, nil, ui.div(children), mask and mask.box)
+	while mask do
+		item = clipped(mask.box, mask.radius, item, mask.outer and mask.outer.box)
+		mask = mask.outer
+	end
+	return item
 end
 
 function G.board(spec, roots, native, did)
@@ -495,6 +551,7 @@ function G.board(spec, roots, native, did)
 	local opening = roots.opening == true
 	local cover = ui.use_state(opening)
 	local handoff = false
+	local visible
 	local function key()
 		local list = roots:get()
 		-- Keep the retained canvas alive as screens arrive. Build the
@@ -515,7 +572,9 @@ function G.board(spec, roots, native, did)
 				return "plain"
 			end
 		end
-		return (if editing then tostring(revision:get()) else "-")
+		local membership = ""
+		if editing then visible, membership = visible_screens(list, spec) else visible = nil end
+		return (if editing then tostring(revision:get()) .. ":" .. membership else "-")
 			.. "/"
 			.. tostring(roots.rev)
 			.. "/"
@@ -538,7 +597,7 @@ function G.board(spec, roots, native, did)
 		local editing = timeline:peek() == did
 		local doc = editing and Timeline.session.doc
 		local snapshot = roots:peek()
-		local effects, ranges, active, streamed, moving = plan(snapshot, cache, ready, speed, doc and doc.tracks)
+		local effects, ranges, active, streamed, moving = plan(snapshot, cache, ready, speed, doc and doc.tracks, visible)
 		native.moving = if not effects then editing else moving
 		if not effects or #effects == 0 then
 			-- A pending mask or reference can leave the first plan empty.

@@ -697,6 +697,218 @@ test("service event: arriving while the row loads wins", function()
 	eq(T.session.doc.duration, 333, "event beats the stale read")
 end)
 
+-- ── frame pacing, per-tick work, time fixes ─────────────────────────────
+
+test("pacing: ticks land on the 120 Hz grid of the run, whatever a tick costs", function()
+	near(T.next_delay(1000, 1000), T.FRAME_MS, "first frame")
+	near(T.next_delay(1003, 1000), T.FRAME_MS - 3, "remainder of the frame")
+	near(T.next_delay(1000 + T.FRAME_MS - 0.5, 1000), T.FRAME_MS + 0.5, "late timer waits a whole frame")
+	ok(T.next_delay(1000, 2000) >= 1, "clock before the anchor")
+	local U, D = setup()
+	D.rows.d1 = { data = T.encode(animated_doc()) }
+	open(U, "d1")
+	T.play()
+	local t0 = T.session.t0
+	local seen = {}
+	for _ = 1, 30 do
+		local before = T.stats().ticks
+		while T.stats().ticks == before do
+			U.advance(1)
+		end
+		table.insert(seen, T.stats().pos)
+	end
+	local n = T.stats().ticks
+	ok(n == 30, "ticks " .. n)
+	-- even steps: every tick one frame (timers in whole ms: within 1 ms)
+	for i = 2, #seen do
+		local step = seen[i] - seen[i - 1]
+		ok(math.abs(step - T.FRAME_MS) <= 1.01, "step " .. i .. ": " .. step)
+	end
+	near(seen[30], 30 * T.FRAME_MS, "no drift over 30 frames", 1.01)
+	ok(t0 == T.session.t0, "anchor kept")
+	T.pause()
+	local count = 0
+	for _ = 1, 100 do
+		U.advance(T.FRAME_MS)
+	end
+	eq(T.stats().ticks, n, "paused: no ticks")
+	_ = count
+end)
+
+test("pacing: about 120 ticks a second, playing state set once per run", function()
+	local U, D = setup()
+	local d = animated_doc()
+	d.loop = true
+	D.rows.d1 = { data = T.encode(d) }
+	open(U, "d1")
+	local playing = U.states["design-lab.timeline.playing"]
+	local before = playing.sets
+	T.play()
+	U.advance(1000)
+	local ticks = T.stats().ticks
+	ok(ticks >= 115 and ticks <= 121, "ticks in a second: " .. ticks)
+	eq(playing.sets - before, 1, "playing published once, not per tick")
+	T.pause()
+	eq(playing.sets - before, 2, "and once on pause")
+	local pos = U.states["design-lab.timeline.pos"]
+	local sets = pos.sets
+	T.seek(T.stats().pos)
+	eq(pos.sets, sets, "same place: no publish")
+end)
+
+test("per tick: each layer's pose computed once per frame for every board", function()
+	local U, D = setup()
+	D.rows.d1 = { data = T.encode(animated_doc()) }
+	local a1 = root("r1", { node("a", 0, 0, 10, 10) })
+	local a2 = root("r2", { node("a", 0, 0, 10, 10) })
+	local R1, R2 = make_roots({ a1, a2 }), make_roots({ a1 })
+	T.attach({ roots = R1, did = "d1" })
+	T.attach({ roots = R2, did = "d1" })
+	open(U, "d1")
+	local real = T.pose
+	local calls = 0
+	T.pose = function(...)
+		calls += 1
+		return real(...)
+	end
+	T.seek(300)
+	-- (and the draws of that frame reuse it too)
+	T.drawer("d1")({}, a1, false)
+	T.drawer("d1")({}, a2, false)
+	T.pose = real
+	eq(calls, 1, "one pose for layer a")
+	eq(#R1.items.keys, 2, "both roots of board 1")
+	eq(#R2.items.keys, 1, "board 2")
+	local m1 = FakeDraw.drawn[#FakeDraw.drawn - 1].live.maps.a
+	near(m1.e, 30, "posed")
+end)
+
+test("per tick: a value edit at the same place redraws (no stale pose)", function()
+	local U, D = setup()
+	D.rows.d1 = { data = T.encode(animated_doc()) }
+	local r = root("r", { node("a", 0, 0, 10, 10) })
+	local R = make_roots({ r })
+	T.attach({ roots = R, did = "d1" })
+	open(U, "d1")
+	T.seek(500)
+	local n = #R.items.keys
+	T.edit(function(d)
+		T.set_key(d, "a", "x", 500, 7)
+	end)
+	eq(#R.items.keys, n + 1, "redrawn after the edit")
+	table.clear(FakeDraw.drawn)
+	T.drawer("d1")({}, r, false)
+	near(FakeDraw.drawn[1].live.maps.a.e, 7, "new value drawn")
+	-- an in-place change announced through refresh is seen too
+	T.session.doc.tracks.a.x[2].v = 9
+	T.refresh()
+	table.clear(FakeDraw.drawn)
+	T.drawer("d1")({}, r, false)
+	near(FakeDraw.drawn[1].live.maps.a.e, 9, "refresh recomputes")
+end)
+
+test("per tick: another Design's board does no work", function()
+	local U, D = setup()
+	D.rows.d1 = { data = T.encode(animated_doc()) }
+	local peeks = 0
+	local other = make_roots({ root("o", { node("a", 0, 0, 10, 10) }) })
+	local peek = other.peek
+	other.peek = function(...)
+		peeks += 1
+		return peek(...)
+	end
+	T.attach({ roots = other, did = "d2" })
+	open(U, "d1")
+	T.play()
+	U.advance(200)
+	eq(peeks, 0, "never read")
+	eq(#other.items.keys, 0)
+end)
+
+test("time: an edit or reload under a running playhead keeps its place", function()
+	local U, D, Sv = setup()
+	local d = animated_doc()
+	d.loop = true
+	d.duration = 1000
+	D.rows.d1 = { data = T.encode(d) }
+	open(U, "d1")
+	T.play()
+	U.advance(2400) -- (third cycle, at ~400)
+	local at = T.stats().pos
+	near(at, 400, "third cycle", 10)
+	-- loop off mid-run: the old clock is 2400 ms in, past the end; the place stays
+	T.edit(function(doc)
+		doc.loop = false
+	end)
+	U.advance(20)
+	ok(T.stats().playing, "still playing")
+	near(T.stats().pos, at + 20, "continues from its place", 10)
+	-- an agent's rewrite with the same duration: no jump
+	local agent = T.decode(T.encode(T.session.doc))
+	agent.loop = true
+	local before = T.stats().pos
+	Sv.emit("timeline", { did = "d1", data = T.encode(agent) })
+	U.advance(20)
+	near(T.stats().pos, before + 20, "reload continues", 10)
+	-- replace with a shorter duration: clamped, wrapped from there
+	T.replace("d1", { duration = 300, loop = false, tracks = agent.tracks })
+	ok(T.stats().pos <= 300, "clamped")
+	U.advance(50)
+	eq(T.stats().pos, 300, "ended at the new end")
+	eq(T.stats().playing, false)
+end)
+
+test("time: playing from the end draws the start at once", function()
+	local U, D = setup()
+	local d = T.blank()
+	d.duration = 1000
+	d.loop = false
+	T.set_key(d, "a", "x", 0, 50, "linear")
+	T.set_key(d, "a", "x", 1000, 0)
+	D.rows.d1 = { data = T.encode(d) }
+	local r = root("r", { node("a", 0, 0, 10, 10) })
+	local R = make_roots({ r })
+	T.attach({ roots = R, did = "d1" })
+	open(U, "d1")
+	T.seek(1000)
+	local n = #R.items.keys
+	T.play()
+	eq(#R.items.keys, n + 1, "start pose shown before the first tick")
+end)
+
+test("easing: Newton solve matches the reference bisection", function()
+	local function reference(p, x)
+		local x1, y1, x2, y2 = p[1], p[2], p[3], p[4]
+		local function bx(u)
+			return 3 * (1 - u) ^ 2 * u * x1 + 3 * (1 - u) * u ^ 2 * x2 + u ^ 3
+		end
+		local function by(u)
+			return 3 * (1 - u) ^ 2 * u * y1 + 3 * (1 - u) * u ^ 2 * y2 + u ^ 3
+		end
+		local lo, hi, u = 0, 1, x
+		for _ = 1, 60 do
+			local v = bx(u)
+			if v < x then
+				lo = u
+			else
+				hi = u
+			end
+			u = (lo + hi) / 2
+		end
+		return by(u)
+	end
+	local curves = { { 0.25, 0.1, 0.25, 1 }, { 0.42, 0, 1, 1 }, { 0, 0, 0.58, 1 }, { 0.34, 1.56, 0.64, 1 },
+		{ 1, 0, 0, 1 }, { 0, 1, 1, 0 }, { 0.9, -0.5, 0.1, 1.5 }, { 0, 0, 0, 0 }, { 1, 1, 1, 1 } }
+	for ci, c in curves do
+		for k = 0, 200 do
+			local x = k / 200
+			near(T.ease(c, x), reference(c, x), `curve {ci} at {x}`, 2e-4)
+		end
+	end
+	local e = { 0.1, 0.2, 0.3, 1.4 }
+	eq(T.ease(e, 0.5), T.ease(e, 0.5), "cached curve stable")
+end)
+
 -- ── assembled draw.luau (timeline_patch applied) ─────────────────────────
 
 if type(DRAW_SRC) == "string" and #DRAW_SRC > 0 then
@@ -742,8 +954,18 @@ if type(DRAW_SRC) == "string" and #DRAW_SRC > 0 then
 				end
 				return Speed
 			end
+			if path == "./streaming" then
+				-- (board streaming: idle in these checks)
+				return setmetatable({ queue = function()
+					return function() end
+				end }, { __index = function()
+					return function() end
+				end })
+			end
 			assert(path == "./motion", "draw.luau requires " .. path)
-			return { frame = function() end, board = function(f, ...) f(...) end }
+			return setmetatable({ frame = function() end, board = function(f, ...) f(...) end }, { __index = function()
+				return function() end
+			end })
 		end,
 	}, { __index = getfenv(1) }))
 	local ok_d, Draw = pcall(chunk)

@@ -196,3 +196,90 @@ fn moving_the_camera_interrupts_an_edit_and_settles_on_the_latest_drawing() {
         1.
     ));
 }
+
+#[test]
+fn forecast_preserves_the_zoom_anchor_in_both_directions() {
+    let prev = [W, H, 1., -15., -42., 1.];
+    let (px, py) = (W * 0.28, H * 0.79);
+    for z in [1.1, 0.91] {
+        let v = view(px - (px + 15.) * z, py - (py + 42.) * z, z);
+        let ahead = predicted_zoom(prev, v, W, H).unwrap();
+        let step = (ahead.scale / motion_view(v, W, H).scale).log2() * 3.;
+        assert!((step - (z - 1.).signum()).abs() < 0.001);
+        assert!(((px - ahead.x) / ahead.scale - (px + 15.)).abs() < 0.001);
+        assert!(((py - ahead.y) / ahead.scale - (py + 42.)).abs() < 0.001);
+    }
+    for z in [0., 0.25, 1., 1.001, 3., f32::NAN] {
+        assert!(predicted_zoom(prev, view(12., 30., z), W, H).is_none());
+    }
+    assert!(predicted_zoom(prev, view(0., 0., 1.1), W + 1., H).is_none());
+    assert!(predicted_zoom([0.; 6], view(0., 0., 1.1), W, H).is_none());
+}
+
+#[test]
+fn late_zoom_samples_do_not_start_a_speculative_level() {
+    let canvas = board(51);
+    let node = node();
+    for late in [false, true] {
+        let mut cache = CanvasCache::default();
+        let (w, h) = (128., 100.);
+        let start = view(0., 0., 1.);
+        let target = view(4., 4., 0.91);
+        cache
+            .get_tiles(node, &canvas, start, w, h, 1., false, 0, &mut Vec::new())
+            .unwrap();
+        let p = cache.pyramids.get_mut(&node).unwrap();
+        // Pin the prior sample on either side of the deadline, including
+        // when the host preempts this test between the two calls.
+        p.zoom.1 = if late {
+            Instant::now() - EXACT_AFTER
+        } else {
+            Instant::now() + Duration::from_secs(30)
+        };
+        let next = predicted_zoom(p.viewport, target, w, h).unwrap();
+        cache
+            .get_tiles(node, &canvas, target, w, h, 1., false, 1, &mut Vec::new())
+            .unwrap();
+        let p = &cache.pyramids[&node];
+        assert_eq!(p.levels.iter().any(|l| l.view.scale == next.scale), !late);
+        assert!(
+            p.tasks
+                .keys()
+                .filter(|k| k.0 == next.scale.to_bits())
+                .count()
+                <= 6
+        );
+    }
+}
+
+#[test]
+fn shrinking_raster_covers_only_its_part_of_the_cell() {
+    let mut cache = CanvasCache::default();
+    let node = node();
+    let canvas = board(80);
+    let initial = view(0., 0., 1.);
+    cache.begin_tiles(node, &canvas, initial, 1., None);
+    let p = cache.pyramids.get_mut(&node).unwrap();
+    p.stand_in = Some(StandIn {
+        view: initial,
+        region: [0, 0, 200, 200],
+        id: 42,
+    });
+    p.textured.insert(42, 0);
+    let mut out = Vec::new();
+    let cell = [0., 0., 256., 256.];
+    let v = view(25., 50., 0.5);
+    assert!(p.stand_in_over(v, 1., cell).is_none());
+    let gaps = p.fill_gaps(v, 1., cell, &[], 1, &mut out);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].1.rect, [25., 50., 100., 100.]);
+    assert_eq!(out[0].0.id, 42);
+    assert_eq!(
+        gaps.iter()
+            .map(|[l, t, r, b]| (r - l) * (b - t))
+            .sum::<f32>(),
+        256. * 256. - 10000.
+    );
+    p.textured.clear();
+    assert_eq!(p.fill_gaps(v, 1., cell, &[], 1, &mut out), vec![cell]);
+}

@@ -1,10 +1,25 @@
 // A scaled canvas tile. Collapse the two positive weights on each axis
 // into a bilinear lookup and use four taps for the negative cubic lobes.
 // Omit the small diagonal products and normalize to preserve flat colours.
-// 3 = standalone premultiplied image, 4 = padded tile in the atlas.
+// 3 = standalone premultiplied image, 4+ = padded tile in the atlas.
 fn zoom_sample(uv: vec2<f32>, mode: f32) -> vec4<f32> {
     if mode < 2.5 { return textureSampleLevel(atlas, tex_sampler, uv, 0.); }
     let dim = vec2<f32>(textureDimensions(atlas));
+    // A fine level can shrink by up to 4x when pulling back quickly.
+    // Sample the footprint of each pixel instead of sharpening an aliased
+    // point. A gentle ramp avoids a discontinuity at the transition.
+    if mode > 4.001 {
+        let slot = floor(uv * dim / 258.) * 258.;
+        let low = slot + 0.5;
+        let high = slot + 257.5;
+        let radius = min((mode - 4.) * 0.75, (mode - 2.7) * 0.25);
+        let a = clamp(uv * dim - radius, low, high) / dim;
+        let b = clamp(uv * dim + radius, low, high) / dim;
+        return 0.25 * (textureSampleLevel(atlas, tex_sampler, a, 0.)
+                     + textureSampleLevel(atlas, tex_sampler, b, 0.)
+                     + textureSampleLevel(atlas, tex_sampler, vec2(a.x, b.y), 0.)
+                     + textureSampleLevel(atlas, tex_sampler, vec2(b.x, a.y), 0.));
+    }
     let p = uv * dim - 0.5;
     let f = fract(p);
     let inv = vec2(1.) - f;

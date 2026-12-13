@@ -142,6 +142,58 @@ impl Pyramid {
                 break;
             }
         }
+        // A shrinking stand-in often only intersects part of a cell.
+        // Preserve those pixels while the next level and backdrop load.
+        if !holes.is_empty()
+            && let Some(s) = self.stand_in
+            && self.textured.contains_key(&s.id)
+        {
+            for hole in holes.drain(..) {
+                if let Some(place) = scaled_part(s.region, s.view, view, scale, hole) {
+                    self.shown.push(s.id);
+                    out.push((
+                        Raster {
+                            id: s.id,
+                            pixels: None,
+                        },
+                        place,
+                    ));
+                    remainder(hole, place, scale, &mut next);
+                } else {
+                    next.push(hole);
+                }
+            }
+            std::mem::swap(&mut holes, &mut next);
+        }
         holes
     }
+}
+
+// Predict one adjacent density, preserving the stationary point of the
+// gesture. Stop at a direction change instead of continuing down an old path.
+fn predicted_zoom(previous: [f32; 6], camera: View, width: f32, height: f32) -> Option<View> {
+    let [w, h, _, x, y, z] = previous;
+    if w != width || h != height || z <= 0. {
+        return None;
+    }
+    let ratio = camera.scale / z;
+    if !(0.66..=1.5).contains(&ratio) || (ratio - 1.).abs() < 0.002 {
+        return None;
+    }
+    let delta = (ratio - 1.).signum();
+    let target = (((camera.scale.log2() * 3. + 0.12).ceil() + delta) / 3.).exp2();
+    let forecast = |a: f32, b: f32, side: f32| {
+        let pivot = ((b - ratio * a) / (1. - ratio)).clamp(0., side);
+        pivot + (b - pivot) * (target / camera.scale)
+    };
+    let x = forecast(x, camera.x, width);
+    let y = forecast(y, camera.y, height);
+    if !x.is_finite() || !y.is_finite() || !target.is_finite() || target <= 0. {
+        return None;
+    }
+    Some(View {
+        x,
+        y,
+        scale: target,
+    })
 }

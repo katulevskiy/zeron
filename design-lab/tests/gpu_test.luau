@@ -148,7 +148,8 @@ local function check(id, shape)
 	end
 	local active = {}
 	local view = state({ x = 0, y = 0, zoom = 1 })
-	local render = G.board({ id = "test", view = view }, roots, active, "d")
+	local render = G.board({ id = "test", view = view, w = function() return 800 end,
+		h = function() return 600 end }, roots, active, "d")
 	local start = captures
 	local kids = render()
 	local name = id:match("shader/([%w%-]+)")
@@ -249,6 +250,24 @@ local function check(id, shape)
 		assert(base[1][1].fill and base[1][2].hidden)
 		assert(not middle[1][1].clip and middle[1][2].fill and middle[1][3].hidden)
 		assert(top[1][2].hidden and top[1][3].text and top[1][1].stroke)
+		root.nodes[1].shape = { k = "rect", r = { 18, 18, 18, 18 } }
+		local masked = render()
+		assert(active.retained and masked[2].rounded() == 18 and masked[2][1].overflow == "hidden")
+		root.nodes[1].shape = nil
+		local list = roots:get()
+		for i = 1, 30 do
+			local key = "off" .. i
+			d.tracks[key] = d.tracks.a
+			table.insert(list, { id = key, nodes = {
+				{ id = key.."frame", clip = true, n = 1, box = { x = 1100, y = 5, w = 320, h = 140 } },
+				{ id = key, p = key.."frame", box = box },
+			} })
+		end
+		assert(#render() == 3 and active.retained)
+		for i = 30, 1, -1 do
+			d.tracks["off" .. i] = nil
+			table.remove(list)
+		end
 		d.tracks.p = d.tracks.a
 		assert(render().id == "test" and not active.retained)
 		named["design-lab.timeline.active"]:set(false)

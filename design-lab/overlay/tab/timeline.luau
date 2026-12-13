@@ -31,7 +31,10 @@
 -- property holds the first key's value, after the last the last's.
 --
 -- Playback runs on `ui.now()` (monotonic ms): position = elapsed since play,
--- wrapped by the duration when looping. Each tick only the board items whose
+-- wrapped by the duration when looping. Ticks fall on a grid of FRAME_MS
+-- (120 Hz) anchored at the run's start, so steps stay even. Each layer's
+-- pose is computed once per frame and shared by every board and draw. Each
+-- tick only the board items whose
 -- roots hold an animated layer whose pose changed draw again (the same
 -- per-item key bump tab/motion.luau uses); the pose is handed to
 -- tab/draw.luau as a live map and opacity, so nothing of the Design changes.
@@ -55,6 +58,10 @@ M.BEZIER = {
 	back = { 0.34, 1.56, 0.64, 1 },
 }
 M.TICK_MS = 16
+-- Playback ticks on a grid of this period anchored at the run's start, so
+-- frames land evenly (up to a 120 Hz display) instead of drifting by the
+-- tick's own cost each time.
+M.FRAME_MS = 1000 / 120
 M.SAVE_MS = 400
 M.CLOSE_GRACE_MS = 1500
 M.MIN_DURATION, M.MAX_DURATION = 100, 60000
@@ -282,17 +289,35 @@ end
 
 local function bezier(p: { number }, x: number): number
 	local x1, y1, x2, y2 = p[1], p[2], p[3], p[4]
-	local function bx(u)
-		return 3 * (1 - u) ^ 2 * u * x1 + 3 * (1 - u) * u ^ 2 * x2 + u ^ 3
-	end
-	local function by(u)
-		return 3 * (1 - u) ^ 2 * u * y1 + 3 * (1 - u) * u ^ 2 * y2 + u ^ 3
+	-- (polynomial coefficients: B(u) = ((a u + b) u + c) u)
+	local cx = 3 * x1
+	local bxc = 3 * (x2 - x1) - cx
+	local ax = 1 - cx - bxc
+	local cy = 3 * y1
+	local byc = 3 * (y2 - y1) - cy
+	local ay = 1 - cy - byc
+	-- Newton first (a few steps converge for every sane curve), bisection
+	-- as the fallback when the slope flattens.
+	local u = x
+	for _ = 1, 6 do
+		local err = ((ax * u + bxc) * u + cx) * u - x
+		if math.abs(err) < 1e-6 then
+			return ((ay * u + byc) * u + cy) * u
+		end
+		local slope = (3 * ax * u + 2 * bxc) * u + cx
+		if math.abs(slope) < 1e-6 then
+			break
+		end
+		u -= err / slope
+		if u < 0 or u > 1 then
+			break
+		end
 	end
 	local lo, hi = 0, 1
-	local u = x
-	for _ = 1, 24 do
-		local v = bx(u)
-		if math.abs(v - x) < 1e-5 then
+	u = x
+	for _ = 1, 30 do
+		local v = ((ax * u + bxc) * u + cx) * u
+		if math.abs(v - x) < 1e-6 then
 			break
 		end
 		if v < x then
@@ -302,8 +327,12 @@ local function bezier(p: { number }, x: number): number
 		end
 		u = (lo + hi) / 2
 	end
-	return by(u)
+	return ((ay * u + byc) * u + cy) * u
 end
+
+-- (a custom curve's clamped points, once per ease table; edits replace the
+-- table, see valid_ease)
+local custom_curves = setmetatable({}, { __mode = "k" })
 
 -- The eased fraction of the way at `u` (0..1).
 function M.ease(e: any, u: number): number
@@ -313,8 +342,12 @@ function M.ease(e: any, u: number): number
 	elseif e == "linear" or e == nil then
 		return u
 	elseif type(e) == "table" and #e == 4 then
-		local p = { tonumber(e[1]) or 0, tonumber(e[2]) or 0, tonumber(e[3]) or 1, tonumber(e[4]) or 1 }
-		p[1], p[3] = math.clamp(p[1], 0, 1), math.clamp(p[3], 0, 1)
+		local p = custom_curves[e]
+		if not p then
+			p = { tonumber(e[1]) or 0, tonumber(e[2]) or 0, tonumber(e[3]) or 1, tonumber(e[4]) or 1 }
+			p[1], p[3] = math.clamp(p[1], 0, 1), math.clamp(p[3], 0, 1)
+			custom_curves[e] = p
+		end
 		return bezier(p, u)
 	end
 	local p = M.BEZIER[e]
@@ -649,6 +682,7 @@ local S = {
 	saves = 0,
 	dirty = false,
 	save_gen = 0,
+	epoch = 0, -- bumped whenever the open doc (or which doc is open) changes
 }
 M.session = S
 local docs = {} -- did → doc (loaded once)
@@ -677,12 +711,21 @@ end
 function M.signals()
     return st("active",false), st("rev",0), st("pos",0)
 end
+-- (what the UI was last told: a tick sets only what changed)
+local shown = { pos = nil :: number?, playing = nil :: boolean? }
 local function publish()
 	local ok, err = pcall(function()
-		st("pos", 0):set(S.pos)
-		st("playing", false):set(S.playing)
+		if shown.pos ~= S.pos then
+			shown.pos = S.pos
+			st("pos", 0):set(S.pos)
+		end
+		if shown.playing ~= S.playing then
+			shown.playing = S.playing
+			st("playing", false):set(S.playing)
+		end
 	end)
 	if not ok then
+		shown.pos, shown.playing = nil, nil
 		warn("state", tostring(err))
 	end
 end
@@ -694,42 +737,100 @@ local function publish_rev()
 	end)
 end
 
+-- The doc changed (an edit, a reload, another doc open): cached poses go.
+local function invalidate()
+	S.epoch += 1
+end
+
+-- Each layer's pose at the playhead, computed once per frame and shared by
+-- every root, board and draw of that frame (nil entries: at rest).
+local frame = { epoch = -1, pos = -1, doc = nil :: any, poses = {} :: any }
+local function pose_now(id: string): any
+	local doc = S.doc
+	if frame.epoch ~= S.epoch or frame.pos ~= S.pos or frame.doc ~= doc then
+		frame.epoch, frame.pos, frame.doc = S.epoch, S.pos, doc
+		frame.poses = {}
+	end
+	local got = frame.poses[id]
+	if got == nil then
+		local p = M.pose(doc, id, S.pos)
+		got = if p and not M.is_rest(p) then p else false
+		frame.poses[id] = got
+	end
+	return got or nil
+end
+
+-- A root's animated nodes ({ id, it } pairs), once per root table and doc.
+local animated_ix = setmetatable({}, { __mode = "k" })
+local function animated_of(root: any): { any }
+	local got = animated_ix[root]
+	if got and got.epoch == S.epoch and got.doc == S.doc then
+		return got.list
+	end
+	local list = {}
+	local ix = nodes_of(root)
+	for id in S.doc.tracks do
+		local it = ix[id]
+		if it then
+			table.insert(list, { id = id, it = it })
+		end
+	end
+	animated_ix[root] = { epoch = S.epoch, doc = S.doc, list = list }
+	return list
+end
+
 -- The pose of every animated node of `root` now; nil when the timeline is
--- closed or none of its nodes moves.
+-- closed or none of its nodes moves. One table per root and frame.
+local root_poses = setmetatable({}, { __mode = "k" })
 local function poses_for(root: any, did: string?): any
 	if not S.active or not S.doc or (did ~= nil and did ~= S.did) then
 		return nil
 	end
-	local ix = nodes_of(root)
+	local c = root_poses[root]
+	if c and c.epoch == S.epoch and c.pos == S.pos and c.doc == S.doc then
+		return c.out
+	end
 	local out = nil
-	for id in S.doc.tracks do
-		local it = ix[id]
-		if it then
-			local p = M.pose(S.doc, id, S.pos)
-			if p and not M.is_rest(p) then
-				out = out or {}
-				out[id] = { it = it, p = p }
-			end
+	for _, a in animated_of(root) do
+		local p = pose_now(a.id)
+		if p then
+			out = out or {}
+			out[a.id] = { it = a.it, p = p }
 		end
 	end
+	root_poses[root] = { epoch = S.epoch, pos = S.pos, doc = S.doc, out = out }
 	return out
 end
 
-local function sig_of(poses: any): string
-	if not poses then
-		return ""
+-- Whether two frames' poses of a root look the same (to the precision a
+-- board shows: 1/1000 unit, 1/10000 of opacity and scale).
+local function close_to(a: number, b: number, tol: number): boolean
+	return math.abs(a - b) < tol
+end
+local function same_poses(a: any, b: any): boolean
+	if a == b then
+		return true
 	end
-	local ids = {}
-	for id in poses do
-		table.insert(ids, id)
+	if not a or not b then
+		return false
 	end
-	table.sort(ids)
-	local parts = {}
-	for _, id in ids do
-		local p = poses[id].p
-		table.insert(parts, string.format("%s:%.3f,%.3f,%.4f,%.3f,%.4f", id, p.x, p.y, p.opacity, p.rotate, p.scale))
+	for id, e in a do
+		local f = b[id]
+		if not f then
+			return false
+		end
+		local p, q = e.p, f.p
+		if p ~= q and not (close_to(p.x, q.x, 5e-4) and close_to(p.y, q.y, 5e-4) and close_to(p.rotate, q.rotate, 5e-4)
+			and close_to(p.opacity, q.opacity, 5e-5) and close_to(p.scale, q.scale, 5e-5)) then
+			return false
+		end
 	end
-	return table.concat(parts, ";")
+	for id in b do
+		if not a[id] then
+			return false
+		end
+	end
+	return true
 end
 
 -- The live state draw_root takes: `base` (a drag's, or false) with the poses
@@ -749,7 +850,13 @@ function M.live_for(root: any, base: any, did: string?): any
 	for id, e in poses do
 		local p = e.p
 		if math.abs(p.x) > 1e-9 or math.abs(p.y) > 1e-9 or math.abs(p.rotate) > 1e-9 or math.abs(p.scale - 1) > 1e-9 then
-			local m = M.pose_map(e.it, p)
+			-- (the entry lives for this frame only: its map is reused by
+			-- every draw of the root until the playhead moves)
+			local m = e.m
+			if not m then
+				m = M.pose_map(e.it, p)
+				e.m = m
+			end
 			maps[id] = if maps[id] then Draw().compose(m, maps[id]) else m
 			any_map = true
 		end
@@ -790,14 +897,18 @@ local function refresh(force: boolean?)
                 table.clear(cv.sigs)
                 continue
             end
+			local mine = cv.did == nil or cv.did == S.did
+			if not mine and next(cv.sigs) == nil then
+				-- (another Design's board, nothing posed on it: no work)
+				continue
+			end
 			local list = cv.roots:peek() or {}
 			local items = cv.roots.items
 			for i, r in list do
-				local poses = if cv.did == nil or cv.did == S.did then poses_for(r, cv.did) else nil
-				local sig = sig_of(poses)
-				local was = cv.sigs[r.id] or ""
-				if sig ~= was or (force and sig ~= "") then
-					cv.sigs[r.id] = if sig == "" then nil else sig
+				local poses = if mine then poses_for(r, cv.did) else nil
+				local was = cv.sigs[r.id]
+				if not same_poses(poses, was) or (force and poses ~= nil) then
+					cv.sigs[r.id] = poses
 					S.bumps += 1
 					local ok, why = pcall(function()
 						items:set_key({ i, "timeline" }, S.bumps)
@@ -815,7 +926,11 @@ local function refresh(force: boolean?)
 		run()
 	end
 end
-M.refresh = refresh
+-- (callers may have changed the doc in place: poses are computed afresh)
+M.refresh = function(force: boolean?)
+	invalidate()
+	refresh(force)
+end
 
 -- ── playback ──────────────────────────────────────────────────────────────
 
@@ -824,16 +939,23 @@ local function stop_loop()
 end
 
 local tick: () -> ()
+-- The wait until the next frame of the grid anchored at S.t0: ticks land on
+-- whole frames of the run whatever a tick (or a slow timer) cost, so poses
+-- advance by even steps. Never less than a millisecond (a late timer waits
+-- for the following frame instead of firing twice).
+function M.next_delay(now: number, t0: number, period: number?): number
+	local f = period or M.FRAME_MS
+	local e = math.max(0, now - t0)
+	local wait = f - (e % f)
+	if wait < 1 then
+		wait += f
+	end
+	return wait
+end
 local function schedule()
 	local g = S.gen
-	local delay = M.TICK_MS
-    for _, cv in canvases do
-        if cv.did == S.did and cv.gpu and cv.gpu.retained then
-            delay = 8
-            break
-        end
-    end
-	U().after(delay, function()
+	local Ui = U()
+	Ui.after(M.next_delay(Ui.now(), S.t0), function()
 		if g == S.gen and S.playing then
 			tick()
 		end
@@ -875,12 +997,28 @@ function M.play()
 	local d = S.doc.duration
 	if not S.doc.loop and S.pos >= d then
 		S.pos = 0
+		refresh()
 	end
 	S.playing = true
 	S.t0 = U().now() - S.pos
 	stop_loop()
 	publish()
 	schedule()
+end
+
+-- After the doc changed under a running playhead (a new duration, loop
+-- switched, a reload): keep the place, clamp it, and re-anchor the clock so
+-- the next tick continues from it instead of jumping.
+local function rebase()
+	if not S.doc then
+		return
+	end
+	-- (the last tick's place: the clock's elapsed time means another place
+	-- under a new duration)
+	S.pos = math.clamp(S.pos, 0, S.doc.duration)
+	if S.playing then
+		S.t0 = U().now() - S.pos
+	end
 end
 
 function M.pause()
@@ -1001,6 +1139,8 @@ end
 
 -- An edit: redraw, then save once edits settle (never per tick).
 local function edited()
+	invalidate()
+	rebase()
 	S.dirty = true
 	S.save_gen += 1
 	local g, did = S.save_gen, S.did
@@ -1029,7 +1169,6 @@ function M.replace(did: string, data: any)
 	docs[did] = M.normalize(data)
 	if S.did == did then
 		S.doc = docs[did]
-		S.pos = math.min(S.pos, S.doc.duration)
 		edited()
 	else
 		M.save_now(did)
@@ -1065,10 +1204,8 @@ function M.external(e: any): string
 		docs[did] = doc
 		if S.doc then
 			S.doc = doc
-			S.pos = math.min(S.pos, doc.duration)
-			if S.playing then
-				S.t0 = U().now() - S.pos
-			end
+			invalidate()
+			rebase()
 			refresh()
 			publish_rev()
 			publish()
@@ -1195,6 +1332,7 @@ end
 function M.use(e: any)
 	env = e or {}
 	table.clear(states)
+	shown.pos, shown.playing = nil, nil
 	table_made = false
 	listening = false
 end
@@ -1208,6 +1346,8 @@ function M.reset()
 	table.clear(canvases)
 	table.clear(states)
 	table.clear(warned)
+	shown.pos, shown.playing = nil, nil
+	invalidate()
 	table_made = false
 	listening = false
 end
@@ -1386,6 +1526,32 @@ local function next_ease(e: any): string
 	return M.EASES[i % #M.EASES + 1]
 end
 
+-- What the lanes (one layer, or the ruler: every layer) are built from:
+-- the duration and every key's time. Value edits keep it, so dragging a
+-- field doesn't rebuild the lanes (and the field) under the pointer.
+local function layout_sig(id: string?): string
+	local d = S.doc
+	if not d then
+		return "-"
+	end
+	local parts = { tostring(d.duration) }
+	if id then
+		local tr = d.tracks[id]
+		for _, prop in M.PROPS do
+			local keys = tr and tr[prop]
+			table.insert(parts, prop)
+			for _, k in keys or {} do
+				table.insert(parts, tostring(k.t))
+			end
+		end
+	else
+		for _, t in M.times(d) do
+			table.insert(parts, tostring(t))
+		end
+	end
+	return table.concat(parts, ",")
+end
+
 -- The floating timeline over the bottom of the board.
 -- `left`: a function giving its x (the shell centres it).
 function M.Panel(L: any, source: any, Kit: any, left: any, bottom: number?): any
@@ -1538,7 +1704,6 @@ function M.Panel(L: any, source: any, Kit: any, left: any, bottom: number?): any
 				M.edit(function(d)
 					M.preset(d, id, pr.id, S.pos)
 				end)
-				M.seek(S.pos)
 			end
 		end))
 	end
@@ -1592,10 +1757,18 @@ function M.Panel(L: any, source: any, Kit: any, left: any, bottom: number?): any
 						return if S.doc then S.doc.duration / 1000 else nil
 					end,
 					set = function(n: number)
+						if not S.doc then
+							return
+						end
+						-- (keys scale with the duration: so does the playhead,
+						-- keeping the pose it shows)
+						local f, at = S.doc.duration, S.pos
 						M.edit(function(d)
 							M.set_duration(d, n * 1000, true)
 						end)
-						M.seek(math.min(S.pos, S.doc and S.doc.duration or 0))
+						if S.doc then
+							M.seek(at * S.doc.duration / f)
+						end
 					end,
 				}),
 			},
@@ -1657,7 +1830,8 @@ function M.Panel(L: any, source: any, Kit: any, left: any, bottom: number?): any
 				h = 14,
 				shrink = 0,
 				Ui.presence(function(): string
-					return tostring(rev:get())
+					local _ = rev:get()
+					return layout_sig(nil)
 				end, function(): any
 					local marks: any = { w = LANE_W, h = 14 }
 					if S.doc then
@@ -1680,7 +1854,9 @@ function M.Panel(L: any, source: any, Kit: any, left: any, bottom: number?): any
 		},
 		-- one lane per property of the selected layer
 		Ui.presence(function(): string
-			return `{selected(source) or ""}|{rev:get()}`
+			local _ = rev:get()
+			local id = selected(source) or ""
+			return `{id}|{layout_sig(id)}`
 		end, lanes, { w_full = true }),
 		Ui.row { gap = 4, items = "center", h = 26, table.unpack(presets_row) },
 	})

@@ -201,3 +201,38 @@ TILES += [
                 }
             }'''),
 ]
+
+# A nested hover layer temporarily replaces the renderer's target dimensions.
+# Keep the image store sized for the entire window throughout the frame.
+RENDERER += [
+    ("    /// Frames drawn, for `image_drawn`.", """    // On-screen canvases and Play's mounted neighbours coexist with the
+    // tile atlas. Capture a single budget before entering nested targets.
+    canvas_window_bytes: usize,
+    /// Frames drawn, for `image_drawn`."""),
+    ("            image_frame: 0,", "            image_frame: 0,\n            canvas_window_bytes: 0,"),
+    ("        self.image_frame += 1;", """        self.canvas_window_bytes = self.width as usize * self.height as usize * 4;
+        self.image_frame += 1;"""),
+    ("(self.width as usize * self.height as usize * 4 * 4).max(IMAGE_TEXTURES)", """{
+            let frame = self.canvas_window_bytes.max(self.width as usize * self.height as usize * 4);
+            // Existing four frames, plus bounded headroom for cached tiles,
+            // independently scaled drivers, and the next transition state.
+            // An allocation ceiling only: no eager texture reservation.
+            (frame * 4).max(IMAGE_TEXTURES) + (frame * 6).clamp(96 << 20, 192 << 20)
+        }"""),
+    ("""        self.retire_node_image(node, found.id);
+        if !self.images.contains_key(&found.id) {""", """        self.retire_node_image(node, found.id);
+        // Canvas rasters bypass ensure_image. Reclaim full detail once
+        // pressure subsides instead of keeping a softened copy forever.
+        let restore = self.images_softer.get(&found.id).is_some_and(|&want| {
+            let held = self.images.get(&found.id).map_or(0, |entry| entry.1);
+            want > held && want <= self.image_share && want + self.images_decoding
+                + self.images.values().map(|e| e.1).sum::<usize>() <= self.image_budget() + held
+        });
+        if restore || !self.images.contains_key(&found.id) {"""),
+    ("""        self.canvases.uploaded(node);
+        Ok(found.id)""", """        self.canvases.uploaded(node);
+        if let Some(at) = self.image_drawn.get_mut(&found.id) {
+            *at = self.image_frame;
+        }
+        Ok(found.id)"""),
+]
