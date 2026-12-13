@@ -99,6 +99,14 @@ async function openGallery({ gallery, gpu = 'auto', chromium: chromiumPath, log 
       const info = await page.evaluate(driver.galleryInfo);
       if (!info.webgl2) throw new Error('WebGL 2 unavailable with --gpu ' + mode);
       if (gpu === 'auto' && mode === 'gl' && /swiftshader/i.test(info.renderer || '')) throw new Error('GPU path fell back to SwiftShader');
+      // Apply at the gallery's compile boundary, after gallery variants
+      // (notably Gasfire) have selected their actual source.
+      const pass = await page.evaluateHandle(require('./noise.cjs').createNoisePass);
+      await page.evaluate((stabilize) => {
+        const compileStage = shader;
+        shader = (type, source) => compileStage(type, type === gl.FRAGMENT_SHADER ? stabilize(source) : source);
+      }, pass);
+      await pass.dispose();
       log(`renderer: ${info.renderer} (${mode})`);
       return {
         browser, page, blocked, pageErrors, galleryUrl,

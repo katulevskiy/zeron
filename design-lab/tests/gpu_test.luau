@@ -152,12 +152,16 @@ local function check(id, shape)
 	local start = captures
 	local kids = render()
 	local name = id:match("shader/([%w%-]+)")
+	if name == "frost" or name == "smoke" or name == "color-field" or name == "silk" then
+		local source = req(tab .. "gpu_src/" .. name).source
+		assert(source:find("vec2<i32>(1i, 1i)", 1, true), name .. " needs integral noise corners")
+	end
 	if index[name] == "Image" then
 		local spec = req(tab .. "gpu_src/" .. name)
 		assert(spec.source:find("ip.params[2].xy", 1, true))
 		local ref = spec.reference
 		if name == "frost" then
-			assert(ref == "height" and spec.source:find("fn lattice", 1, true))
+			assert(ref == "height")
 		elseif name == "smoke" or name == "smoke-original" or name == "noise-strings" or name == "smoosh" then
 			assert(ref == "uv")
 		end

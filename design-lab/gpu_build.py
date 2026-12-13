@@ -37,17 +37,20 @@ def reference_uv(src):
     return None
 
 
+def stabilize_noise(sources):
+    """Use the same GLSL lowering as the headless renderer, once per build."""
+    result = subprocess.run(
+        ["node", HERE / "shaders/lib/noise.cjs"],
+        input=json.dumps(sources),
+        text=True,
+        stdout=subprocess.PIPE,
+        check=True,
+    )
+    return json.loads(result.stdout)
+
+
 def compile_one(src, row, name):
     shape = row["kind"] == "Shape"
-    if name == "frost":
-        # Shared lattice corners must hash identically from either cell.
-        # Materialize their integral coordinates before the float hash so
-        # GPU contraction cannot fold in the neighbouring cell's offset.
-        start = src.index("float vnoise(")
-        end = src.index("}", start)
-        noise = src[start:end].replace("hash21(", "lattice(")
-        corner = "float lattice(vec2 p){return hash21(vec2(ivec2(p)));}\n"
-        src = src[:start] + corner + noise + src[end:]
     # The gallery smooths the heated tips and limits the hue excursion.
     if name == "heated-shapes":
         src = src.replace("1.0-abs(x)/len", "1.0-sqrt(x*x+0.0025)/sqrt(len*len+0.0025)")
@@ -241,6 +244,7 @@ def build(root, assets, shaders):
     ids = {}
     work = root / "tab/gpu_src"
     work.mkdir(exist_ok=True)
+    candidates = []
     for name, row in shaders.items():
         if not row["motion"] or name == "gasfire":
             continue
@@ -249,8 +253,10 @@ def build(root, assets, shaders):
         path = next((assets / v for v in row["paths"] if (assets / v).is_file()), None)
         if path is None:
             continue
+        candidates.append((name, row, path))
+    sources = stabilize_noise([path.read_text() for _, _, path in candidates])
+    for (name, row, _), src in zip(candidates, sources, strict=True):
         try:
-            src = path.read_text()
             source, fields, reference = compile_one(src, row, name)
         except ValueError as e:
             print("fallback", name, str(e)[:108])
