@@ -19,6 +19,12 @@ static size_t n;
 static int count, changes, top, bottom;
 static double begin, end, latest, worst;
 static int slow, partial;
+// Store intervals only, no image data. Enough for 20s at 800 Hz.
+static double gaps[16000];
+static int compare_gap(const void *a, const void *b) {
+  double x = *(const double *)a, y = *(const double *)b;
+  return (x > y) - (x < y);
+}
 static void global(void *d, struct wl_registry *r, uint32_t key,
                    const char *name, uint32_t ver) {
   if (!strcmp(name, "wl_shm"))
@@ -71,6 +77,8 @@ static void ready(void *d, Frame *f, uint32_t hi, uint32_t lo, uint32_t ns) {
       partial++;
     if (a || b) {
       double delta = t - latest;
+      if ((size_t)changes <= sizeof(gaps) / sizeof(*gaps))
+        gaps[changes - 1] = 1000 * delta;
       if (delta > 0.012)
         slow++;
       if (delta > worst)
@@ -123,5 +131,11 @@ int main(int argc, char **argv) {
          count, seconds, (count - 1) / seconds, changes / seconds,
          top / seconds, bottom / seconds, partial);
   printf("%d intervals >12 ms, longest gap %.2f ms\n", slow, 1000 * worst);
+  if (changes && (size_t)changes <= sizeof(gaps) / sizeof(*gaps)) {
+    qsort(gaps, changes, sizeof(*gaps), compare_gap);
+    printf("Visible update gaps in ms, p50 %.2f, p95 %.2f, p99 %.2f\n",
+           gaps[(changes * 50 - 1) / 100], gaps[(changes * 95 - 1) / 100],
+           gaps[(changes * 99 - 1) / 100]);
+  }
   return 0;
 }

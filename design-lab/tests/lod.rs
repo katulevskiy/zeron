@@ -505,3 +505,35 @@ fn a_fast_zoom_reserves_a_focal_job_even_with_a_full_foreground() {
     assert_eq!(p.tasks.keys().filter(|k| k.0 == bits).count(), 1);
     assert!(p.tasks.contains_key(&(bits, 0, 0)));
 }
+
+#[test]
+fn worker_tile_matches_straight_pixels_after_upload() {
+    let mut c = Canvas::new();
+    for i in 0..=255u8 {
+        c.fill(
+            Path::rectangle(Rect::new(i as f32, 0., 1., 16.)),
+            Color(135, 71, 251, i),
+        );
+    }
+    let c = Arc::new(c);
+    let v = view(0., 0., 1.);
+    let region = [0, 0, 256, 16];
+    let text = SharedText::default();
+    let tile = rasterize_pixels(&c, v, 1., region, None, &text, true).unwrap();
+    let capture = rasterize_region(&c, v, 1., region, None, &text).unwrap();
+    assert!(tile.is_premultiplied());
+    assert!(!capture.is_premultiplied());
+    let mut expected = capture.pixels().to_vec();
+    zgx::image::premultiply(&mut expected);
+    assert_eq!(tile.pixels(), expected);
+}
+
+#[test]
+fn all_tiled_canvases_share_one_edit_wait_per_frame() {
+    let mut cache = CanvasCache::default();
+    let start = Instant::now();
+    let due = cache.edit_deadline(0, start);
+    assert_eq!(due, start + CHANGE_WAIT);
+    assert_eq!(cache.edit_deadline(0, due + CHANGE_WAIT), due);
+    assert_eq!(cache.edit_deadline(1, due), due + CHANGE_WAIT);
+}

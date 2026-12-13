@@ -77,3 +77,54 @@ fn variable_render_cost_does_not_shift_the_grid() {
         assert_eq!(pacer.next, Some(slot + LabPacer::PERIOD));
     }
 }
+
+#[test]
+fn missed_deadline_pays_no_extra_period() {
+    let mut pacer = LabPacer::default();
+    let start = Instant::now();
+    assert!(pacer.grant(start));
+    let finish = start + Duration::from_millis(12);
+    pacer.presented(finish);
+    assert!(pacer.grant(finish));
+    pacer.presented(finish + Duration::from_millis(2));
+    assert!(!pacer.grant(finish + Duration::from_millis(3)));
+    assert_eq!(pacer.deferred, Some(finish + LabPacer::PERIOD));
+}
+
+#[test]
+fn only_one_late_callback_is_bridged_until_the_display_wakes() {
+    let mut pacer = LabPacer::default();
+    let now = Instant::now();
+    pacer.on_redraw();
+    assert!(pacer.grant(now));
+    pacer.presented(now);
+    pacer.bridge(Duration::from_millis(16));
+    assert!(pacer.deferred.is_none());
+    pacer.bridge(LabPacer::PERIOD);
+    let next = now + LabPacer::PERIOD;
+    assert_eq!(pacer.deferred, Some(next));
+    pacer.synthetic = true;
+    pacer.on_redraw();
+    assert!(pacer.grant(next));
+    pacer.synthetic = false;
+    pacer.presented(next);
+    pacer.bridge(LabPacer::PERIOD);
+    assert!(pacer.deferred.is_none());
+    pacer.on_redraw();
+    assert!(!pacer.grant(next + Duration::from_millis(2)));
+    assert_eq!(pacer.deferred, Some(next + LabPacer::PERIOD));
+}
+
+#[test]
+fn warning_checks_coalesce_without_starving_the_final_layout_or_inspector() {
+    let mut p = LabPacer::default();
+    let start = Instant::now();
+    assert!(p.check_layout(start, false));
+    for i in 1..=14 {
+        assert!(!p.check_layout(start + i * LabPacer::PERIOD, false));
+        assert_eq!(p.check_due, Some(start + Duration::from_millis(125)));
+    }
+    assert!(p.check_layout(p.check_due.unwrap(), false));
+    assert!(p.check_due.is_none());
+    assert!(p.check_layout(start + Duration::from_millis(127), true));
+}

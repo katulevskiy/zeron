@@ -699,6 +699,29 @@ end)
 
 -- ── frame pacing, per-tick work, time fixes ─────────────────────────────
 
+test("pacing: the native frame clock replaces the timer and ignores a late callback after pause", function()
+	local U, D = setup()
+	D.rows.d1 = { data = T.encode(animated_doc()) }
+	open(U, "d1")
+	local pending
+	U.next_frame = function(f)
+		assert(not pending)
+		pending = f
+		return true
+	end
+	T.play()
+	local t = T.stats().ticks
+	U.advance(50)
+	eq(T.stats().ticks, t, "no concurrent timer")
+	local f = pending
+	pending = nil
+	f(1, 1000 / 120)
+	eq(T.stats().ticks, t + 1, "one tick for a late frame")
+	T.pause()
+	pending(2, 1000 / 120)
+	eq(T.stats().ticks, t + 1, "no tick when paused")
+end)
+
 test("pacing: ticks land on the 120 Hz grid of the run, whatever a tick costs", function()
 	near(T.next_delay(1000, 1000), T.FRAME_MS, "first frame")
 	near(T.next_delay(1003, 1000), T.FRAME_MS - 3, "remainder of the frame")

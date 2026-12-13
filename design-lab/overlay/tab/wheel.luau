@@ -14,7 +14,8 @@
 -- floor speed ends the tail on time, so the last frame lands on the exact
 -- goal with a step no bigger than the ones before it.
 --
--- Ticks run on a 120 Hz grid: each one targets the next refresh slot, steps
+-- Window hosts use the compositor frame index. On older hosts the fallback
+-- ticks run on a 120 Hz grid: each one targets the next refresh slot, steps
 -- by whole slots and wakes just past that slot's start. A free running 7 ms
 -- timer beat against 8.33 ms refreshes, drawing two cameras into one refresh
 -- every few frames and leaving the shown steps uneven.
@@ -44,18 +45,18 @@ return function(ui, view, present, reduced, lo, hi)
         local r = math.exp(k*a)
         return px + (shown.x-px)*r, py + (shown.y-py)*r, z0*r
     end
-    local function tick()
+    local function tick(frame, interval)
         scheduled = false
         if not goal then return end
         local t = ui.now()
-        local s = math.floor(t / PERIOD) + 1
-        if slot and s <= slot then
+        local s = frame or (math.floor(t / PERIOD) + 1)
+        if not frame and slot and s <= slot then
             -- Still inside the slot already drawn: wait for the next one.
             scheduled = true
             ui.after(math.max(MARGIN, slot*PERIOD - t + MARGIN), tick)
             return
         end
-        local dt = if slot then (s - slot)*PERIOD else INPUT_DT
+        local dt = if slot then (s - slot)*(interval or PERIOD) else (interval or INPUT_DT)
         slot = s
         -- Compare in screen space. A distant world origin otherwise
         -- adds a long deceleration to exactly the same gesture.
@@ -76,7 +77,14 @@ return function(ui, view, present, reduced, lo, hi)
         shown = {x=x, y=y, zoom=z}
         present(x, y, z)
         scheduled = true
-        ui.after(s*PERIOD - t + MARGIN, tick)
+        if ui.next_frame and ui.next_frame(tick) then
+            if not frame then slot = nil end
+            return
+        end
+        if frame then
+            slot = math.floor(t / PERIOD) + 1
+        end
+        ui.after(slot*PERIOD - t + MARGIN, tick)
     end
     local function wheel(factor, ax, ay)
         local current = view:peek()

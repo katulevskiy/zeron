@@ -955,11 +955,13 @@ end
 local function schedule()
 	local g = S.gen
 	local Ui = U()
-	Ui.after(M.next_delay(Ui.now(), S.t0), function()
+	local function advance()
 		if g == S.gen and S.playing then
 			tick()
 		end
-	end)
+	end
+	if Ui.next_frame and Ui.next_frame(advance) then return end
+	Ui.after(M.next_delay(Ui.now(), S.t0), advance)
 end
 
 -- Position at `now` of the run that started at S.t0.

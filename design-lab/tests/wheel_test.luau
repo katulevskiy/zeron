@@ -150,4 +150,50 @@ advance(1)
 assert(#frames == n and nextTick and nextDelay > 1)
 run()
 assert(current.zoom == 2)
+
+-- Native delivery is independent of timer phase. A late grant catches up
+-- by index. A cancelled gesture must not re-arm the window.
+do
+    local pending
+    local native = {
+        now = function() return 123456 end,
+        next_frame = function(f)
+            assert(not pending)
+            pending = f
+            return true
+        end,
+        after = function() error("unexpected timer") end,
+    }
+    current = {x=50,y=70,zoom=1}
+    local trigger, stop = create(native,{peek=function() return current end},draw,function() return false end,0.02,25)
+    local function grant(i)
+        local f = pending
+        pending = nil
+        f(i, 1000/120)
+        assert(anchored(150,270,100,200))
+    end
+    trigger(2,150,270)
+    grant(123)
+    local first = current.zoom
+    grant(125)
+    assert(current.zoom>first)
+    for i=126,180 do
+        if not pending then break end
+        grant(i)
+    end
+    assert(not pending and current.zoom==2)
+    trigger(1.5,150,270)
+    local before=current
+    stop()
+    grant(181)
+    assert(not pending and current==before)
+end
+
+-- A virtual clock exposes the API but declines the callback.
+ui.next_frame = function() return false end
+current = {x=50,y=70,zoom=1}
+wheel(2,150,270)
+assert(nextTick)
+run()
+assert(anchored(150,270,100,200) and current.zoom == 2)
 print("wheel: ok")
