@@ -36,9 +36,9 @@ function M.material(id, opts)
     return fill
 end
 
-function M.bind(d)
-    local links = Images.links(d.did)
-    for _, url in Images.missing(d.doc, links) do
+function M.bind(d, resolved, known)
+    local links = known or Images.links(d.did)
+    for _, url in Images.missing(if resolved then {children=resolved} else d.doc, links) do
         local row = index[string.match(url, "^lab:(.+)$") or ""]
         if row and row.picture then
             local img = Images.put(read(row.picture))

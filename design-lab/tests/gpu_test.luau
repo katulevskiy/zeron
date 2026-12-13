@@ -266,3 +266,30 @@ check('shader/color-field\n\n{"u_colorA":"#ef0188","u_drift":0.12}')
 check('glyph/shader/chrome-pro\nSpring\n{"u_speed":0.4}', true)
 check("glyph/shader/chrome-pro\nLegacy\n{}", true)
 assert(compiled >= 6)
+
+-- Mixed Market-style board. Eighteen uses of a single program should
+-- stay native. A drag on the unrelated screen keeps the same passes.
+do
+    local box = {x=3,y=5,w=144,h=84}
+    local plain = {id="plain", nodes=table.create(1601, {id="text", box=box})}
+    local repeated = {id="effects", nodes={}}
+    for i=1,18 do
+        repeated.nodes[i]={id=tostring(i),box=box, fill={{live="shader/aurora"}}}
+    end
+    local active, roots = {}, state({plain, repeated})
+    roots.rev = 1
+    roots.items = state({{}, {}})
+    function roots:full() return plain end
+    local render = G.board({id="test",view=state({x=0,y=0,zoom=1})},roots,active,"d")
+    assert(#render()==37 and active["shader/aurora"])
+    local live = {hide={plain=true}}
+    roots.items:set({{live=live}, {}})
+    local layers = render()
+    assert(#layers==37 and active["shader/aurora"])
+    local seen
+    draw.draw_root = function(_, part, edit) assert(part==plain) seen=edit end
+    layers[1].draw_item({}, {live=live})
+    assert(seen==live)
+    roots.items:set({{}, {live=live}})
+    assert(render().id=="test", "drag through a GPU split uses transformed canvas")
+end

@@ -208,11 +208,50 @@ function M.picture(key: string, listeners: { (key: string) -> () })
 		ui.batch(function()
 			for _, k in keys do
 				for _, l in listeners do
-					l(k)
+					(l :: any)(k, keys)
 				end
 			end
 		end)
 	end)
+end
+
+-- Large boards use per-item drawing for every retained pass, including
+-- mixed native and streamed materials. Small static passes are whole draws.
+function M.large(list: {any}): boolean
+    local count = 0
+    for _, root in list do
+        count += #(root.nodes or {})
+        if count > 1600 then return true end
+    end
+    return false
+end
+
+-- Bitmap arrivals are paint changes. Avoid invalidating the hit index,
+-- selection, panels and drag state for every image. Shader passes also
+-- depend on the root identity, so invalidate those once per burst.
+local serial = 0
+function M.refresh(roots: any, keys: {string}?, hasLive: any)
+    local list = roots:peek()
+    local composite = not M.large(list) and hasLive(list)
+    serial += 1
+    ui.batch(function()
+        for i, root in list do
+            local hit = keys == nil
+            for _, key in keys or {} do
+                if M.shows(root.nodes, key) then hit = true break end
+            end
+            if not hit then continue end
+            if composite then
+                local nextRoot = table.clone(root)
+                nextRoot.pics = serial
+                local live = roots:live_at(i)
+                roots:set_key(i, nextRoot)
+                if live then roots:set_live(i, live) end
+            else
+                roots.items:set_key({i, "asset"}, serial)
+            end
+        end
+    end)
 end
 
 return M

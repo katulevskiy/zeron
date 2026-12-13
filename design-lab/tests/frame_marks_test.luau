@@ -211,4 +211,17 @@ test("not at work: title only, no outline or badge", function()
 	assert(#texts(c) == 1)
 end)
 
+test("moving a selection preserves a single title and status badge", function()
+    local o = opts(index(1400, true), 1, "Chat")
+    o.sel.f1 = true
+    o.boxes = {f1={bounds={200, 300, 1400, 400}}}
+    local still, moving = fake(), fake()
+    o.selectedOnly = false
+    M.draw(still, o)
+    assert(#still.calls == 0)
+    o.selectedOnly = true
+    M.draw(moving, o)
+    assert(#texts(moving)==2 and texts(moving)[1].args[2]==218 and badge_of(moving))
+end)
+
 print(`{passed} passed`)

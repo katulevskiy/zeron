@@ -91,9 +91,11 @@ def prepare():
     anchor = "    if let Some(handler) = &rare.aux_click {"
     update("lower", [(anchor, (HERE/'middle.rs').read_text()+anchor)])
     import tile_patch
-    update("canvas/tiles", tile_patch.EDITS, "zgx-gpu")
+    import raster_patch
+    update("lib", raster_patch.RENDERER, "zgx-gpu")
+    update("canvas/tiles", tile_patch.EDITS + raster_patch.TILES, "zgx-gpu")
     import pacing_patch
-    update("canvas", pacing_patch.BACKDROPS, "zgx-gpu")
+    update("canvas", pacing_patch.BACKDROPS + raster_patch.CANVAS, "zgx-gpu")
     update("application", pacing_patch.APPLICATION, "zgx-desktop")
     update("lib", pacing_patch.LOADED)
     update("elements_report", pacing_patch.ELEMENTS)

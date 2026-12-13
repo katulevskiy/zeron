@@ -65,8 +65,8 @@ class FramePatch(unittest.TestCase):
         self.assertIn("-- Hover.", body)
 
     def test_frames_canvas_follows_the_board_view(self):
-        start = self.canvas.index("id = `design-frames-{tab_id}`")
-        end = self.canvas.index("ui.canvas {", start)
+        start = self.canvas.index("local function frame_labels(")
+        end = self.canvas.index("return ui.overlay(with_aux({", start)
         block = self.canvas[start:end]
         self.assertIn("view = function(): any", block)
         self.assertIn("return view:get() or", block)
@@ -76,7 +76,8 @@ class FramePatch(unittest.TestCase):
         self.assertNotIn("view:get()", draw)
         self.assertNotIn("view:peek()", draw)
         # under the selection's marks, over agent_fx
-        self.assertLess(self.canvas.index("AgentFx.Layer("), self.canvas.index("design-frames-"))
+        self.assertIn("if selectedOnly then shown:get() else nil", draw)
+        self.assertLess(self.canvas.index("AgentFx.Layer("), self.canvas.index("frame_labels(false), frame_labels(true)"))
         self.assertLess(self.canvas.index("design-frames-"), self.canvas.index("design-marks-"))
         self.assertIn('local FrameMarks = require("./frame_marks")', self.canvas)
 
@@ -99,7 +100,7 @@ class FramePatch(unittest.TestCase):
     def test_module_tests(self):
         r = luau(str(HERE / "tests/frame_marks_test.luau"), "-a", frame_patch.MODULE)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        self.assertIn("8 passed", r.stdout)
+        self.assertIn("9 passed", r.stdout)
 
     def test_needs_speed_patch_first(self):
         other = self.tmp / "early"

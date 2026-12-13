@@ -203,7 +203,7 @@ end
 
 -- Whether a root's bounds meet a board's view (board points; the view maps
 -- board → screen as x * zoom + v.x).
-local function in_view(cv: any, b: any): boolean
+local function in_view(cv: any, b: any, overview: boolean?): boolean
 	local v, s = peek(cv.view), peek(cv.size)
 	if not b or not readable(v) or not readable(s) then
 		return false
@@ -214,6 +214,10 @@ local function in_view(cv: any, b: any): boolean
 	if z <= 0 or sw <= 0 or sh <= 0 then
 		return false
 	end
+	-- Below eight display points a streamed repaint costs a whole
+	-- screen rebuild for a few pixels. Keep the poster or last frame.
+	-- GPU paints bypass this scheduler and keep animating at any zoom.
+	if overview and z * math.max(b[3]-b[1], b[4]-b[2]) < 8 then return false end
 	local m = M.MARGIN
 	local sx0, sy0 = b[1] * z + vx, b[2] * z + vy
 	local sx1, sy1 = b[3] * z + vx, b[4] * z + vy
@@ -227,7 +231,7 @@ local function visible(cv: any, inf: any, id: string): boolean
     local moving = cv.gpu and cv.gpu.moving
     if boxes.unknown or moving == true or (moving and moving[id]) then return in_view(cv, inf.box) end
     for _, box in boxes do
-        if in_view(cv, box) then return true end
+        if in_view(cv, box, not M.stills[id:match('^[^\n]+')]) then return true end
     end
     return false
 end

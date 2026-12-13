@@ -170,8 +170,8 @@ require("./tab/project_files").listen(zeron, KIND)
     patch(root, "tab/shell", [
         ('label = "Share link…"', 'label = "Save review copy…"'),
         ('for _, t in TOOLS do\n\t\t\tlocal name, key', 'require("./lab").actions(source, sel_ids, edit, acts)\n        for _, t in TOOLS do\n\t\t\tlocal name, key')])
-    import board_patch, pan_patch, comments_patch, live_patch, font_patch, speed_patch, pin_storage_patch, frame_patch, latency_patch, timeline_patch, glyph_patch, gpu_patch
-    for extension in (board_patch, pan_patch, comments_patch, live_patch, font_patch, speed_patch, pin_storage_patch, frame_patch, latency_patch, timeline_patch, glyph_patch, gpu_patch):
+    import board_patch, pan_patch, comments_patch, live_patch, font_patch, speed_patch, pin_storage_patch, frame_patch, latency_patch, timeline_patch, glyph_patch, gpu_patch, load_patch
+    for extension in (board_patch, pan_patch, comments_patch, live_patch, font_patch, speed_patch, pin_storage_patch, frame_patch, latency_patch, timeline_patch, glyph_patch, gpu_patch, load_patch):
         extension.integrate(root, patch)
     for path in root.rglob("*.luau"):
         if "pack" not in path.parts:

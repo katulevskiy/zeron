@@ -155,6 +155,7 @@ local function title(c: any, o: any, id: string, n: any, b: { number }): number?
 	glyph_frame(c, x0, y0 - 19 * k, k, icon)
 	local opts = { size = 12 * k, weight = 500, font = o.font, color = color, baseline = "bottom" }
 	c:text(name, x0 + 18 * k, y0 - 6 * k, opts)
+	if not n.it.wip then return nil end
 	local tw = c:measure_text(name, opts)
 	return x0 + 18 * k + tw
 end
@@ -210,7 +211,11 @@ function M.draw(c: any, o: any)
 	local i = o.ix
 	local L = o.look
 	local ends: { [string]: number } = {}
+	local function belongs(id: string): boolean
+		return o.selectedOnly == nil or (o.sel[id] == true) == o.selectedOnly
+	end
 	for _, id in i.kids[""] or {} do
+		if not belongs(id) then continue end
 		local n = i.by[id]
 		if n and n.it.t == "frame" then
 			local live = o.boxes and o.boxes[id]
@@ -221,6 +226,7 @@ function M.draw(c: any, o: any)
 		end
 	end
 	for _, id in o.wip_ids do
+		if not belongs(id) then continue end
 		local n = i.by[id]
 		if n and n.it.wip then
 			outline(c, o, n.m, n.it.box.w, n.it.box.h, L.agent, 1.5, L.agent_soft)
@@ -261,8 +267,12 @@ CANVAS = [
      "reduce = reduce_fx, moving = frame_moving }),\n"
      "\t\t" + MARK + "Screens' names, agents' outlines and badges, in Canvas\n"
      "\t\t-- units under the board's view: a pan moves them with the board.\n"
-     "\t\tui.canvas {\n"
-     "\t\t\tid = `design-frames-{tab_id}`,\n"
+     "\t\tframe_labels(false), frame_labels(true)"),
+    ("return ui.overlay(with_aux({",
+     "\t-- Only selected labels follow drag positions. Keep the rest recorded.\n"
+     "\tlocal function frame_labels(selectedOnly: boolean)\n"
+     "\t\treturn ui.canvas {\n"
+     "\t\t\tid = if selectedOnly then `design-focus-{tab_id}` else `design-frames-{tab_id}`,\n"
      "\t\t\tw_full = true,\n\t\t\th_full = true,\n\t\t\tabsolute = true,\n\t\t\tleft = 0,\n\t\t\ttop = 0,\n"
      "\t\t\tpointer_events = \"none\",\n"
      "\t\t\tview = function(): any\n"
@@ -272,12 +282,12 @@ CANVAS = [
      "\t\t\t\tlocal i = ix:get()\n"
      "\t\t\t\tlocal sel = {}\n"
      "\t\t\t\tfor _, id in selection:get() or {} do\n\t\t\t\t\tsel[id] = true\n\t\t\t\tend\n"
-     "\t\t\t\tlocal sh = shown:get()\n"
+     "\t\t\t\tlocal sh = if selectedOnly then shown:get() else nil\n"
      "\t\t\t\tFrameMarks.draw(c, {\n"
      "\t\t\t\t\tzoom = frame_zoom:get(),\n"
      "\t\t\t\t\tix = i,\n"
      "\t\t\t\t\twip_ids = Draw.speed.wip_ids(i),\n"
-     "\t\t\t\t\tsel = sel,\n"
+     "\t\t\t\t\tsel = sel, selectedOnly = selectedOnly,\n"
      "\t\t\t\t\thover = hover:get(),\n"
      "\t\t\t\t\tboxes = sh and sh.boxes,\n"
      "\t\t\t\t\tlook = look(),\n"
@@ -290,7 +300,7 @@ CANVAS = [
      "\t\t\t\t\tend,\n"
      "\t\t\t\t})\n"
      "\t\t\tend,\n"
-     "\t\t}"),
+     "\t\t}\n\tend\n\treturn ui.overlay(with_aux({"),
 ]
 
 AGENT_FX = [

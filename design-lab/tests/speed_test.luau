@@ -292,6 +292,37 @@ do
 	check(#got == 8 and batches == 2, "a picture after it: its own batch")
 end
 
+-- Asset redraws leave the plain board's drag state and revision alone.
+do
+    local writes, replaced, live = {}, 0, {x=4}
+    local list = {
+        {nodes={{fill={{src="img:a"}, {src="img:b"}}}}},
+        {nodes={{fill={{src="img:c"}}}}},
+    }
+    local roots = {
+        peek=function() return list end,
+        items={set_key=function(_, path, v) writes[path[1]]=v end},
+        live_at=function() return live end,
+        set_key=function(_, i, r) list[i]=r replaced+=1 live=nil end,
+        set_live=function(_, i, v) live=v end,
+    }
+    local listeners = {function(key, batch)
+        if key == batch[1] then Speed.refresh(roots, batch, function() return false end) end
+    end}
+    Speed.picture("a",listeners)
+    Speed.picture("b",listeners)
+    advance(Speed.WAIT)
+    check(writes[1] and not writes[2] and replaced==0, "only the affected paint item is written")
+    Speed.refresh(roots, nil, function() return false end)
+    check(writes[2] and writes[1]==writes[2], "font update reaches both roots")
+    Speed.refresh(roots, {"a","b"}, function() return true end)
+    check(replaced==1 and live.x==4, "one shader invalidation, preserving drag")
+    local previous = writes[1]
+    table.insert(list, {nodes=table.create(1601, {})})
+    Speed.refresh(roots, {"a"}, function() return true end)
+    check(replaced==1 and writes[1]~=previous and live.x==4, "large mixed boards retain geometry during asset arrivals")
+end
+
 print(`speed: {passed} passed, {failed} failed`)
 if failed > 0 then
 	error("failures", 0)

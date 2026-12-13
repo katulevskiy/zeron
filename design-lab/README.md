@@ -44,11 +44,13 @@ Assembly uses the small Rust helper under `gpu/` to translate supported local GL
 
 On Linux Wayland the Lab host follows compositor callbacks with a 120 fps ceiling per window. It reads the output rate after the surface enters a monitor and follows monitor changes without requiring a resize. Early callbacks wait for the next 8.33 ms slot while input continues. The window combines pending layout work and caps individual tile waits at 1 ms. Missed slots, lower display rates and unsupported effects can reduce the visible rate. This ceiling applies to the standalone Lab build, including other tabs in its window. Zoom previews shrink under cache pressure, and template checks reuse parsed declarations while the UI source stays identical.
 
+The interactive window lays out up to four screens at a time for paginated scene requests. Large drawings start on tile workers. The shared cache for converted pixels is limited to 64 MiB and 256 images. On boards over 1,600 nodes, loading an image only invalidates the affected drawing items. Moving an ordinary screen leaves the other screens' labels and shader layers in place. Coarse wheel zoom takes 32 ms to reach its exact target. Small deltas, pinch gestures and reduced motion use direct zoom.
+
 To measure visible updates, open the Lab on your own private scale-1 agent display. Set its mode with `agent-display sway "$id" 'output HEADLESS-1 mode --custom 1920x1080@120Hz'`. Frame a continuously animated shader and keep the camera still. Run `design-lab/tests/frame_probe.sh "$id" X Y WIDTH EVEN_HEIGHT` over a region where both halves animate. The probe needs a C compiler, Wayland client headers, wayland-scanner and Cargo's cached wayland-protocols-wlr crate. It compares adjacent pixel buffers for 20 seconds without saving them. Check the measured sample rate since virtual display periods can round to whole milliseconds. A split update means only one half changed. Pause playback and repeat to check for unrelated motion.
 
-The board keeps up to eight native effects in paint order. On the timeline, up to four independent tracks can move, scale, rotate and fade their entire groups, including native shader fills, without regenerating the drawing commands on each tick. Nested tracks, transformed or rounded clipping parents and larger timelines fall back to the editor's original pose renderer. The compositor fades a group as a whole, so overlapping shapes can blend differently during a fade.
+The first eight native paint slots accept all supported effects. Up to sixteen more slots are available for procedural shaders. On the timeline, up to four independent tracks can move, scale, rotate and fade their entire groups, including native shader fills, without regenerating the drawing commands on each tick. Nested tracks, transformed or rounded clipping parents and larger timelines fall back to the editor's original pose renderer. The compositor fades a group as a whole, so overlapping shapes can blend differently during a fade.
 
-Active drag previews, unsupported samplers and overflow effects use the streamed playback path. For static layouts the worker checks the bounds of each use of a fill, so a tall page can keep offscreen effects idle. On mixed boards of up to 1,600 nodes, static passes also ignore streamed frame updates. The worker targets 60 fps for a single effect or 30 per effect for several. Actual rates depend on scene, display and GPU. Shader screenshots, exports and prototype playback still use the existing poster or export path. Legacy Chrome Pro silver crops reconstruct a mask from the parent frame name without modifying saved media.
+Drag previews that cross native passes, unsupported samplers and overflow effects use the streamed playback path. For static layouts the worker checks the bounds of each use of a fill, so a tall page can keep offscreen effects idle. Streamed animations under eight display points on both axes keep their poster or last frame until zoomed in. GPU animations keep playing. On mixed boards of up to 1,600 nodes, static passes also ignore streamed frame updates. The worker targets 60 fps for a single effect or 30 per effect for several. Actual rates depend on scene, display and GPU. Shader screenshots, exports and prototype playback still use the existing poster or export path. Legacy Chrome Pro silver crops reconstruct a mask from the parent frame name without modifying saved media.
 
 ## Import an HTML artifact
 
@@ -145,6 +147,8 @@ python3 -B design-lab/tests/motion_patch_test.py
 luau design-lab/tests/pins_test.luau
 luau design-lab/tests/feedback_test.luau -a "$(cat design-lab/overlay/tab/board.luau)"
 luau design-lab/tests/animation_test.luau
+luau design-lab/tests/pages_test.luau
+luau design-lab/tests/wheel_test.luau
 luau design-lab/tests/stream_test.luau
 python3 -B design-lab/tests/timeline_patch_test.py
 python3 -B design-lab/tests/pin_storage_patch_test.py

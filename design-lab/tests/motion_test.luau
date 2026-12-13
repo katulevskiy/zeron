@@ -459,6 +459,17 @@ local function unit(Motion, label)
 		r.detach()
 	end)
 
+	t("a miniature streamed paint stops repainting and wakes on zoom", function()
+		local r = rig(Motion, { root("s1", 0, 0, { "shader/aurora" }) }, {view={x=0,y=0,zoom=0.02}})
+		r.U.advance(1000)
+		eq(#r.S.calls, 0)
+		r.view:set({x=0,y=0,zoom=1})
+		Motion.interact()
+		r.U.advance(450)
+		ok(#r.S.calls > 0, "zoom resumes playback")
+		r.detach()
+	end)
+
 	t("roots without shaders: no calls, idle", function()
 		local plain = { id = "p", nodes = { { id = "p", t = "frame", box = { x = 0, y = 0, w = 10, h = 10 }, fill = { { k = "image", src = "img:x" } } } } }
 		local r = rig(Motion, { plain })

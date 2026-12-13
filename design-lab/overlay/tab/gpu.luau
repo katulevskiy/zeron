@@ -5,6 +5,7 @@ local Motion = require("./motion")
 local Timeline = require("./timeline")
 local Draw = require("./draw")
 local available = require("./gpu_index")
+local Speed = require("./speed")
 local G = {}
 local programs, failed = {}, {}
 local count = 0
@@ -293,11 +294,15 @@ local function plan(list, cache, ready, speed, tracks)
 					and not it.xf
 					and area.w > 0
 					and area.h > 0
-					and paints < 8
+					-- Cheap procedural backgrounds share compiled programs. Leave
+					-- them on the GPU even on boards with repeated effects.
+					and paints < 24
 					and j == #it.fill
 					and (not p.gif or speed == 1)
 				then
-					e = descriptor(p.live, cache, ready, root, i, j)
+					if paints < 8 or available[p.live:match('^shader/([%w_%-]+)')] == 'Procedural' then
+						e = descriptor(p.live, cache, ready, root, i, j)
+					end
 				end
 				if not e then
 					skipped[p.live] = true
@@ -481,6 +486,9 @@ function G.board(spec, roots, native, did)
 			table.remove(Draw.listeners, i)
 		end
 	end)
+	-- Membership is valid only for this exact layout. A streamed
+	-- bitmap (including a static material) alone never splits a root.
+	local unsplit = setmetatable({}, { __mode = "k" })
 	local function key()
 		local list = roots:get()
 		local editing = timeline:get() == did
@@ -489,8 +497,11 @@ function G.board(spec, roots, native, did)
 		end
 		-- A drag can move a subtree, hide it or resize its clip. Use the
 		-- editor's transformed drawing until the new layout is committed.
-		for _, item in roots.items:get() do
-			if item.live then
+		-- An ordinary, unsplit screen can stay in its retained pass
+		-- during edits. Reverting the entire board to one canvas tears
+		-- down every material and its tile cache on the first drag.
+		for i, item in roots.items:get() do
+			if item.live and (editing or not unsplit[list[i]]) then
 				return "plain"
 			end
 		end
@@ -522,9 +533,14 @@ function G.board(spec, roots, native, did)
 		-- On mixed boards only passes containing a streamed fill
 		-- should follow per-frame updates to roots.items. Large documents
 		-- keep per-root draws to stay inside the script's per-call limit.
-		local size = 0
-		for _, r in snapshot do
-			size += #(r.nodes or {})
+		local large = Speed.large(snapshot)
+		table.clear(unsplit)
+		if large and not editing then
+			for _, range in ranges do
+				if range.first == range.last then
+					unsplit[range.root] = true
+				end
+			end
 		end
 		local elapsed = Motion.elapsed()
 		local kids = container()
@@ -559,10 +575,10 @@ function G.board(spec, roots, native, did)
 					parts[root] = part
 				end
 				if part then
-					Motion.board(Draw.draw_root, c, part, false)
+					Motion.board(Draw.draw_root, c, part, item.live or false)
 				end
 			end
-			if next(streamed) and not streamed[pass] and size <= 1600 then
+			if next(streamed) and not streamed[pass] and not large then
 				layer.each, layer.draw_item = nil, nil
 				layer.draw = function(c)
 					for _, root in snapshot do
