@@ -73,6 +73,9 @@ def main():
         shutil.copy(HERE / "tests" / "motion_test.luau", lab / "tests")
         shutil.copy(HERE / "overlay" / "tab" / "motion.luau", root / "tab" / "motion.luau")
         patch = build_patch()
+        if "playing = props.playing" in (root / "tab/canvas.luau").read_text():
+            import play_fast
+            play_fast.suspend_editor(root, lambda r, path, reps: patch(r, path, [(b, a) for a, b in reversed(reps)]))
         if "local wheel, cancel_wheel" in (root / "tab/canvas.luau").read_text():
             import load_patch
             patch(root, "tab/canvas", [(b, a) for a, b in reversed(load_patch.WHEEL)])

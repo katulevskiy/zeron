@@ -247,6 +247,7 @@ end
 local function shown(): { string }
 	local seen, ids = {}, {}
 	for _, cv in canvases do
+		if cv.playing and peek(cv.playing) then continue end
 		for _, r in roots_of(cv) do
 			if cv.roots.opening then break end
 			local inf = info(r)
@@ -700,7 +701,7 @@ end
 -- A board shows `cv.roots` (tab/roots.luau) through `cv.view` ({x, y, zoom})
 -- in `cv.size` ({w, h}). Returns the function that lets it go (on cleanup).
 function M.attach(cv: any): () -> ()
-	local entry = { gpu=cv.gpu, roots = cv.roots, view = cv.view, size = cv.size }
+	local entry = { playing=cv.playing, gpu=cv.gpu, roots = cv.roots, view = cv.view, size = cv.size }
 	table.insert(canvases, entry)
 	if not started then
 		started, clock = true, 0

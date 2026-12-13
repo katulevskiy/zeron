@@ -1,6 +1,6 @@
 // Adjacent wheel and pinch steps share worker jobs. Rendering one of these
 // levels never changes the actual camera or the coordinates used for picking.
-const EXACT_AFTER: Duration = Duration::from_millis(15);
+const EXACT_AFTER: Duration = Duration::from_millis(25);
 
 fn motion_view(camera: View, width: f32, height: f32) -> View {
     // Three levels per octave. Sample slightly above display density so
@@ -87,6 +87,8 @@ impl Pyramid {
         others: &[usize],
         clock: u64,
         out: &mut Vec<(Raster, Placement)>,
+        fresh: &mut usize,
+        most: usize,
     ) -> Vec<[f32; 4]> {
         let mut holes = vec![c];
         let mut next = Vec::new();
@@ -113,13 +115,16 @@ impl Pyramid {
                         continue;
                     };
                     let id = tile.image.id();
-                    if !self.textured.contains_key(&id) {
+                    if !self.textured.contains_key(&id) && *fresh >= most {
                         continue;
                     }
                     for hole in holes.drain(..) {
                         if let Some(place) =
                             scaled_part(region((i, j)), level.view, view, scale, hole)
                         {
+                            if self.textured.insert(id, 0).is_none() {
+                                *fresh += 1;
+                            }
                             self.shown.push(id);
                             tile.used = clock;
                             level.used = clock;

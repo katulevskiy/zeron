@@ -91,15 +91,15 @@ def prepare():
         "on_aux_click" =>''')])
     anchor = "    if let Some(handler) = &rare.aux_click {"
     update("lower", [(anchor, (HERE/'middle.rs').read_text()+anchor)])
-    import lod_patch
+    import lod_patch, hierarchy_patch
     import tile_patch
     import raster_patch
     update("lib", raster_patch.RENDERER + [lod_patch.renderer], "zgx-gpu")
     update("draw", lod_patch.FILTER, "zgx-gpu", "wgsl")
-    update("canvas/tiles", tile_patch.EDITS + raster_patch.TILES + [lod_patch.edits], "zgx-gpu")
+    update("canvas/tiles", tile_patch.EDITS + raster_patch.TILES + [lod_patch.edits] + hierarchy_patch.TILES, "zgx-gpu")
     update("canvas/tiles/tests", [("use super::*;", "use super::*;\n" + (HERE/"tests/lod.rs").read_text())], "zgx-gpu")
     import pacing_patch
-    update("canvas", pacing_patch.BACKDROPS + raster_patch.CANVAS, "zgx-gpu")
+    update("canvas", pacing_patch.BACKDROPS + raster_patch.CANVAS + hierarchy_patch.CANVAS, "zgx-gpu")
     update("application", pacing_patch.APPLICATION, "zgx-desktop")
     update("lib", pacing_patch.LOADED)
     update("elements_report", pacing_patch.ELEMENTS)

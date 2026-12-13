@@ -127,7 +127,7 @@ def edits(source):
         let full'''),
         (section("            // Else the backdrop", "        // Those used least"),
          """            if !covered {
-                let holes = p.fill_gaps(view, scale, c, &others, clock, out);
+                let holes = p.fill_gaps(view, scale, c, &others, clock, out, &mut fresh, most);
                 p.covered &= holes.is_empty();
                 for c in holes {
 """ + ''.join('        ' + line for line in section("            if !covered && let Some((drawn, pieces))",

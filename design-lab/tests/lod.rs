@@ -270,7 +270,7 @@ fn shrinking_raster_covers_only_its_part_of_the_cell() {
     let cell = [0., 0., 256., 256.];
     let v = view(25., 50., 0.5);
     assert!(p.stand_in_over(v, 1., cell).is_none());
-    let gaps = p.fill_gaps(v, 1., cell, &[], 1, &mut out);
+    let gaps = p.fill_gaps(v, 1., cell, &[], 1, &mut out, &mut 0, 0);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].1.rect, [25., 50., 100., 100.]);
     assert_eq!(out[0].0.id, 42);
@@ -281,5 +281,227 @@ fn shrinking_raster_covers_only_its_part_of_the_cell() {
         256. * 256. - 10000.
     );
     p.textured.clear();
-    assert_eq!(p.fill_gaps(v, 1., cell, &[], 1, &mut out), vec![cell]);
+    assert_eq!(
+        p.fill_gaps(v, 1., cell, &[], 1, &mut out, &mut 0, 0),
+        vec![cell]
+    );
+}
+
+#[test]
+fn uploaded_play_surfaces_keep_their_handles_across_large_flows() {
+    let mut scene = Scene::new(1024., 1024.);
+    let mut cache = CanvasCache::default();
+    let mut c = Canvas::new();
+    c.fill(
+        Path::rectangle(Rect::new(0., 0., 1024., 1024.)),
+        Color(51, 22, 33, 255),
+    );
+    let c = Arc::new(c);
+    let mut nodes = Vec::new();
+    for _ in 0..10 {
+        let id = scene.append(
+            scene.root(),
+            NodeKind::Canvas(c.clone()),
+            Default::default(),
+        );
+        let raster = cache.get(id, &c, 1024., 1024., 1.).unwrap();
+        cache.uploaded(id);
+        cache.uploaded(id);
+        nodes.push((id, raster.id));
+    }
+    assert!(cache.bytes() < 64 * 1024);
+    for (id, texture) in nodes {
+        let hit = cache.get(id, &c, 1024., 1024., 1.).unwrap();
+        assert_eq!(hit.id, texture);
+        assert!(hit.pixels.is_none());
+    }
+    assert_eq!(cache.rasterizations(), 10);
+}
+
+#[test]
+fn cluster_query_preserves_clip_stack_and_paint_order() {
+    let mut items = vec![
+        Detail {
+            bounds: [300., 300., 500., 500.],
+            kind: Feature::Edge
+        };
+        200
+    ];
+    items[0].kind = Feature::Control;
+    items[199].kind = Feature::Control;
+    items[51].bounds = [-4., -1., 2., 5.];
+    items[121].bounds = [-10., -5., 1., 1.];
+    let tree = DetailTree::build(items);
+    assert_eq!(tree.visible([0., 0., 1., 1.]), vec![0, 51, 121, 199]);
+    assert_eq!(tree.importance([30., 40., 55., 78.], 1.), 0);
+}
+
+#[test]
+fn view_cut_prioritizes_pointer_and_type_while_reusing_parents() {
+    let mut cache = CanvasCache::default();
+    let id = node();
+    let camera = view(0., 0., 1.);
+    cache.begin_tiles(id, &board(100), camera, 1., None);
+    let p = cache.pyramids.get_mut(&id).unwrap();
+    p.detail = Some((
+        DetailTree::build(vec![
+            Detail {
+                bounds: [-100., -100., 3000., 2000.],
+                kind: Feature::Flat(1.),
+            },
+            Detail {
+                bounds: [2110., 100., 2130., 122.],
+                kind: Feature::Label,
+            },
+            Detail {
+                bounds: [1660., 100., 1700., 122.],
+                kind: Feature::Continuous,
+            },
+        ]),
+        DetailTree::default(),
+    ));
+    let cut = p.refinement(
+        0,
+        &[(0, 0), (4, 0), (5, 0), (6, 0), (8, 0), (15, 0)],
+        &cache.text,
+        [4000., 900., 1., 0., 0., 0.9],
+        camera,
+        [4000, 900],
+    );
+    assert_eq!(cut[0].1, 0);
+    assert_eq!(cut[1], (cut[1].0, cut[2].1, cut[2].2));
+    assert_eq!(p.levels[cut[1].1].view.scale, 0.25);
+    assert_eq!(p.levels[cut[3].1].view.scale, 0.5);
+    assert_eq!(cut[4].1, 0);
+    assert_eq!(cut[5].1, usize::MAX);
+}
+
+#[test]
+fn sampled_images_match_reference_with_clip_and_alpha() {
+    let mut src = sk::Pixmap::new(94, 73).unwrap();
+    for (i, px) in src.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let a = if i % 3 == 1 { 160 } else { 255 };
+        *px = [(i % 131) as u8, (i % 113) as u8, (i % 127) as u8, a];
+    }
+    let mut mask = sk::Mask::new(302, 282).unwrap();
+    for (i, c) in mask.data_mut().iter_mut().enumerate() {
+        *c = if i % 302 < 81 {
+            0
+        } else if i % 302 < 95 {
+            145
+        } else {
+            255
+        };
+    }
+    for radius in [0., 27.] {
+        for clip in [None, Some(&mask)] {
+            let rect = Rect::new(0., 0., 195., 168.);
+            let mut actual = sk::Pixmap::new(302, 282).unwrap();
+            actual.fill(sk::Color::from_rgba8(31, 60, 93, 218));
+            let mut reference = actual.clone();
+            let tr = sk::Transform::from_row(1.37, 0., 0., 1.53, 2.125, 3.25);
+            assert!(sample_image(
+                &mut actual,
+                src.as_ref(),
+                rect,
+                rect,
+                radius,
+                tr,
+                clip
+            ));
+            let paint = sk::Paint {
+                shader: sk::Pattern::new(
+                    src.as_ref(),
+                    sk::SpreadMode::Pad,
+                    sk::FilterQuality::Bilinear,
+                    1.,
+                    sk::Transform::from_scale(rect.width / 94., rect.height / 73.),
+                ),
+                ..Default::default()
+            };
+            let p = path(&Path::rounded_rect(rect, radius).unwrap()).unwrap();
+            reference.fill_path(&p, &paint, sk::FillRule::Winding, tr, clip);
+            let diff = actual
+                .data()
+                .iter()
+                .zip(reference.data())
+                .map(|(&a, &b)| a.abs_diff(b))
+                .collect::<Vec<_>>();
+            let peak = diff.iter().max().unwrap();
+            let mean = diff.iter().map(|&v| v as usize).sum::<usize>() as f32 / diff.len() as f32;
+            assert!(
+                *peak <= 2 && mean < 0.05,
+                "radius={radius} peak={peak} mean={mean}"
+            );
+        }
+    }
+}
+
+#[test]
+fn partial_child_uses_one_upload_and_parent_covers_only_the_remainder() {
+    let mut cache = CanvasCache::default();
+    let id = node();
+    let v = view(0., 0., 1.);
+    cache.begin_tiles(id, &board(50), v, 1., None);
+    let p = cache.pyramids.get_mut(&id).unwrap();
+    let tile = || Tile {
+        image: Arc::new(ImageData::new(256, 256, vec![128; TILE_BYTES]).unwrap()),
+        used: 0,
+        stale: false,
+        before: None,
+    };
+    let lo = tile();
+    let hi = tile();
+    let (parent, child) = (lo.image.id(), hi.image.id());
+    p.levels[0].tiles.insert((0, 0), lo);
+    p.textured.insert(parent, 0);
+    p.levels.push(Level {
+        view: view(0., 0., 2.),
+        painted: [0, 0, 512, 512],
+        used: 0,
+        tiles: HashMap::from([((0, 0), hi)]),
+    });
+    for budget in [0, 1] {
+        let mut out = Vec::new();
+        let mut fresh = 0;
+        let gaps = p.fill_gaps(
+            v,
+            1.,
+            [0., 0., 256., 256.],
+            &[1, 0],
+            42,
+            &mut out,
+            &mut fresh,
+            budget,
+        );
+        assert!(gaps.is_empty());
+        assert_eq!(fresh, budget);
+        assert_eq!(out[0].0.id, if budget == 0 { parent } else { child });
+        assert_eq!(
+            out.iter().map(|(_, p)| p.rect[2] * p.rect[3]).sum::<f32>(),
+            256. * 256.
+        );
+    }
+}
+
+#[test]
+fn a_fast_zoom_reserves_a_focal_job_even_with_a_full_foreground() {
+    let id = node();
+    let mut cache = CanvasCache::default();
+    let start = view(0., 0., 1.);
+    let next = view(-5., -5., 1.1);
+    let c = board(64);
+    cache.begin_tiles(id, &c, start, 1., None);
+    let p = cache.pyramids.get_mut(&id).unwrap();
+    p.viewport = [1200., 960., 1., 0., 0., 1.];
+    p.zoom.1 = Instant::now() + Duration::from_secs(30);
+    let forecast = predicted_zoom(p.viewport, next, 1200., 960.).unwrap();
+    cache
+        .get_tiles(id, &c, next, 1200., 960., 1., false, 0, &mut vec![])
+        .unwrap();
+    let p = &cache.pyramids[&id];
+    let bits = forecast.scale.to_bits();
+    assert!(p.tasks.len() > 6);
+    assert_eq!(p.tasks.keys().filter(|k| k.0 == bits).count(), 1);
+    assert!(p.tasks.contains_key(&(bits, 0, 0)));
 }

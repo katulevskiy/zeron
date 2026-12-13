@@ -236,3 +236,36 @@ RENDERER += [
         }
         Ok(found.id)"""),
 ]
+
+# The GPU has the pixels. Keep the node's view, placement and texture ID
+# outside the CPU pixel budget. Counting uploaded rasters against both
+# budgets evicts every Play screen on every frame at high display scales.
+# Interactive pans promote to tiles using the GPU image as a stand-in.
+# A blocking capture or lost texture can still re-rasterize from the scene.
+CANVAS += [
+    ("Its size in bytes, uploaded or not: what the budget counts.", "CPU charge: pixel buffer until upload, descriptor thereafter."),
+    ("The bytes its rasters take, uploaded or not.", "CPU charge of the cached rasters and uploaded descriptors."),
+    ("""        // A panned raster's are kept: a pan past it draws what is new
+        // beside them.
+        if let Some(entry) = self.entries.get_mut(&node)
+            && entry.panned.is_none()
+        {
+            entry.pixels = None;
+        }""", """        if let Some(entry) = self.entries.get_mut(&node) {
+            // Keep a small charge for the resident descriptor.
+            let resident = entry.bytes.min(std::mem::size_of::<Entry>());
+            self.bytes -= entry.bytes - resident;
+            entry.bytes = resident;
+            entry.pixels = None;
+        }"""),
+]
+
+CANVAS += [
+    ("fn draw_image(\n", (Path(__file__).parent / "sample.rs").read_text() + "\nfn draw_image(\n"),
+    ("    // Sampled linearly, as the GPU", """    if opacity >= 1. && shown == rect &&
+        sample_image(pixmap, picture, rect, placed, radius, transform, clip) {
+        return Ok(());
+    }
+    // Sampled linearly, as the GPU"""),
+    ("if alpha > 0 {\n            for channel in &mut p[..3]", "if alpha > 0 && alpha < 255 {\n            for channel in &mut p[..3]"),
+]

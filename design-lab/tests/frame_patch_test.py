@@ -104,7 +104,7 @@ class FramePatch(unittest.TestCase):
     def test_module_tests(self):
         r = luau(str(HERE / "tests/frame_marks_test.luau"), "-a", frame_patch.MODULE)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        self.assertIn("13 passed", r.stdout)
+        self.assertIn("14 passed", r.stdout)
 
     def test_name_hits_follow_the_drawn_names(self):
         start = self.canvas.index("local function label_at(")
