@@ -41,6 +41,8 @@ def integrate(root, patch):
     '''),
     ])
     patch(root, 'tab/canvas', WHEEL)
+    import cold_patch
+    cold_patch.integrate(root, patch)
 
 
 WHEEL = [

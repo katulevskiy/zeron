@@ -489,11 +489,21 @@ function G.board(spec, roots, native, did)
 	-- Membership is valid only for this exact layout. A streamed
 	-- bitmap (including a static material) alone never splits a root.
 	local unsplit = setmetatable({}, { __mode = "k" })
+	-- While pages arrive one retained drawing owns the whole board.
+	-- Keep that drawing behind the native layers during their first tile
+	-- upload, then unmount it. Ordinary edits never go through this path.
+	local opening = roots.opening == true
+	local cover = ui.use_state(opening)
+	local handoff = false
 	local function key()
 		local list = roots:get()
+		-- Keep the retained canvas alive as screens arrive. Build the
+		-- native paint stack once when their order is complete.
+		if opening and roots.opening then return "opening" end
 		local editing = timeline:get() == did
 		if not editing and not Motion.has_live(list) then
-			return "plain"
+			-- Ordinary boards can keep the original canvas and all its tiles.
+			return if opening and not handoff then "opening" else "plain"
 		end
 		-- A drag can move a subtree, hide it or resize its clip. Use the
 		-- editor's transformed drawing until the new layout is committed.
@@ -515,11 +525,14 @@ function G.board(spec, roots, native, did)
 			.. "/"
 			.. sp:get()
 	end
-	return ui.presence(key, function(tag)
+	local stackNode = ui.presence(key, function(tag)
 		table.clear(native)
+		if tag == "opening" then
+			return ui.div({})
+		end
 		if tag == "plain" then
 			native.moving = true
-			return ui.canvas(spec)
+			return if opening and not handoff then ui.div({}) else ui.canvas(spec)
 		end
 		local speed = if st:peek() then sp:peek() else 0
 		local editing = timeline:peek() == did
@@ -528,7 +541,21 @@ function G.board(spec, roots, native, did)
 		local effects, ranges, active, streamed, moving = plan(snapshot, cache, ready, speed, doc and doc.tracks)
 		native.moving = if not effects then editing else moving
 		if not effects or #effects == 0 then
-			return ui.canvas(spec)
+			-- A pending mask or reference can leave the first plan empty.
+			-- Keep its tiles until a real replacement stack is assembled.
+			return if opening and not handoff then ui.div({}) else ui.canvas(spec)
+		end
+		if opening and not handoff then
+			handoff = true
+			-- Start the grace period after the first stack build gets a
+			-- chance to paint. Compiling the GPU effects can take a frame.
+			ui.after(16, function()
+				if cache.alive then
+					ui.after(180, function()
+						if cache.alive then cover:set(false) end
+					end)
+				end
+			end)
 		end
 		-- On mixed boards only passes containing a streamed fill
 		-- should follow per-frame updates to roots.items. Large documents
@@ -596,5 +623,16 @@ function G.board(spec, roots, native, did)
 		end
 		return ui.div(kids)
 	end, { absolute = true, left = 0, top = 0, w_full = true, h_full = true, pointer_events = "none" })
+	if not opening then return stackNode end
+	local first = table.clone(spec)
+	first.id = spec.id .. "-opening"
+	first.pointer_events = "none"
+	return ui.div({
+		absolute=true, left=0, top=0, w_full=true, h_full=true, pointer_events="none",
+		ui.presence(function() return cover:get() end, function(visible)
+			return if visible then ui.canvas(first) else ui.div({})
+		end, {absolute=true,left=0,top=0,w_full=true,h_full=true,pointer_events="none"}),
+		stackNode,
+	})
 end
 return G

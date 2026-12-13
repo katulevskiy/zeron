@@ -951,6 +951,7 @@ else
 		setfenv(chunk, setmetatable({
 			ui = fake_ui,
 			require = function(path: string): any
+				if path == "./streaming" then return require(BUILD .. "tab/streaming") end
 				if path == "./speed" then return require(BUILD .. "tab/speed") end
 				assert(path == "./motion", "draw.luau requires " .. path)
 				return BMotion

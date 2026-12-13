@@ -293,3 +293,25 @@ do
     roots.items:set({{}, {live=live}})
     assert(render().id=="test", "drag through a GPU split uses transformed canvas")
 end
+
+-- When the last page arrives a mask/reference can still be decoding.
+-- The first drawing must survive an empty plan and the next upload.
+do
+    local paint = {live="gif/pending"}
+    local root = {id="cold", nodes={{id="photo",box={x=0,y=0,w=100,h=100},fill={paint}}}}
+    local roots, active = state({root}), {}
+    roots.rev, roots.opening, roots.items = 1,true,state({{}})
+    local view=state({x=0,y=0,zoom=1})
+    local timers={}
+    local after = mock.after
+    mock.after=function(_,f) table.insert(timers,f) end
+    local layers = G.board({id="cold",view=view},roots,active,"d")
+    assert(layers[1]().id=="cold-opening" and not layers[2]().id)
+    roots.opening=false
+    assert(not layers[2]().id and #timers==0 and layers[1]().id=="cold-opening")
+    draw.images.pending={w=100,h=100}
+    assert(#layers[2]()==3 and layers[1]().id=="cold-opening")
+    while #timers>0 do table.remove(timers,1)() end
+    assert(not layers[1]().id)
+    mock.after=after
+end

@@ -101,7 +101,9 @@ def main():
         if already:
             # (build.py applied it: undo it on the copy, then apply it again)
             live_patch.integrate(root, lambda r, path, reps: patch(r, path, [(b, a) for a, b in reversed(reps)]))
-            assert "Motion" not in (root / "tab" / "draw.luau").read_text(), "revert left Motion in draw.luau"
+            # Cold loading also checks board depth independently of live paints.
+            reverted = (root / "tab" / "draw.luau").read_text()
+            assert "Motion" not in reverted.replace("Motion.on_board()", ""), "live hooks left in draw.luau"
             print("build already had live_patch: reverted on the copy")
         before = digests(root)
         live_patch.integrate(root, patch)

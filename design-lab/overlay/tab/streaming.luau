@@ -1,0 +1,221 @@
+-- A window-wide scheduler. Shared images have one request, regardless
+-- of the number of screens and open panes using them.
+local M = {}
+local views = {}
+local assets = setmetatable({}, {__mode="k"})
+local wake
+local dormant=false
+function M.watch(roots,view,size)
+    local target = {roots=roots,view=view,size=size}
+    views[target] = true
+    return function() views[target] = nil end
+end
+function M.moved(force)
+    if wake and (force or not dormant) then wake() end
+end
+
+local function camera(target)
+    local v,s = target.view:peek(),target.size:peek()
+    if not v or not s or s.w<=0 or s.h<=0 or v.zoom<=0 then return nil end
+    return {x=v.x, y=v.y, z=v.zoom, w=s.w, h=s.h}
+end
+
+-- Prefer the part of a large screen under the camera, then the near edge.
+local function score(v,x,y,w,h)
+    if not v then return 1 end
+    local l,t = x*v.z+v.x,y*v.z+v.y
+    local r,b = l+w*v.z,t+h*v.z
+    local distance = math.max(0,l-v.w,t-v.h,-r,-b)
+    if distance>192 then return 0 end
+    if distance>0 then return 1 end
+    local area = (math.min(v.w,r)-math.max(0,l))*(math.min(v.h,b)-math.max(0,t))
+    return 2+math.min(1,area/(v.w*v.h))
+end
+
+function M.order(roots, ids)
+    local rank = {}
+    for target in views do
+        if target.roots~=roots then continue end
+        local v = camera(target)
+        if not v then continue end
+        for _,root in roots:peek() do
+            local p = root.pending
+            if p then rank[root.id] = math.max(rank[root.id] or 0,score(v,p[2],p[3],p[4],p[5])) end
+        end
+    end
+    if not next(rank) then return ids end
+    local ordered, original = {}, {}
+    for i,id in ids do ordered[i],original[id]=id,i end
+    table.sort(ordered,function(a,b)
+        local x,y = rank[a] or 1, rank[b] or 1
+        if x==y then return original[a]<original[b] end
+        return x>y
+    end)
+    return ordered
+end
+
+local function pictures(root)
+    if assets[root] then return assets[root] end
+    local list = {}
+    for _,it in root.nodes or {} do
+        for _,p in it.fill or {} do
+            local key = type(p.src)=="string" and p.src:match("^img:(.+)$")
+            if key and not p.inputId then
+                table.insert(list,{key=key,box=if it.xf then nil else it.box})
+            end
+        end
+    end
+    assets[root] = list
+    return list
+end
+
+-- The window and the service share the plugin's own database. Read image
+-- payloads without making a second copy through the scene VM. Older hosts
+-- and schema mismatches can still use the service.
+type Fetch = (string, (string?) -> ()) -> ()
+function M.reader(db: any, fallback: Fetch): Fetch
+    if not db or not db.query then return fallback end
+    return function(key: string, got: (string?) -> ())
+        local function retry() fallback(key,got) end
+        db.query("SELECT data FROM images WHERE key = ?", {key}):after(function(rows)
+            local data=rows and rows[1] and rows[1].data
+            if type(data) ~= "string" then
+                retry()
+                return
+            end
+            local pad = (4-#data%4)%4
+            got(if pad==0 then data else data..string.rep("=",pad))
+        end,retry)
+    end
+end
+
+local function large(key: string)
+    -- Images.key encodes the file length in hex after its two hashes.
+    return key:sub(1,3)=="p1-" and (tonumber(key:sub(20),16) or 0)>=512*1024
+end
+
+function M.queue(ui: any, draw: any, done: (string) -> ()): (string) -> ()
+    local big=false
+    local jobs, running, sequence, scheduled = {},0,0,false
+    local function add(key,force)
+        if draw.images[key]~=nil then return end
+        if not jobs[key] then
+            sequence+=1
+            jobs[key]={key=key,seq=sequence,tries=0}
+        end
+        if force then jobs[key].force=true end
+    end
+    local pump
+    local function schedule()
+        if scheduled or running>=3 then return end
+        scheduled=true
+        ui.after(0,function()
+            scheduled=false
+            pump()
+        end)
+    end
+    wake=schedule
+    local function launch(j)
+        running+=1
+        j.big=large(j.key)
+        if j.big then big=true end
+        j.started=true
+        j.tries+=1
+        local finished=false
+        local function finish(bitmap)
+            if finished then return end
+            finished=true
+            running-=1
+            if j.big then big=false end
+            if not bitmap and j.tries<3 then
+                ui.after(160*j.tries,function()
+                    j.started=false
+                    schedule()
+                end)
+            else
+                jobs[j.key]=nil
+                draw.images[j.key]=bitmap or false
+                done(j.key)
+            end
+            schedule()
+        end
+        local ok=pcall(draw.fetch,j.key,function(b64)
+            if finished then return end
+            if not b64 or not ui.decode_image then
+                finish(nil)
+                return
+            end
+            local started=pcall(function()
+                ui.decode_image(b64):after(finish,function() finish(nil) end)
+            end)
+            if not started then finish(nil) end
+        end)
+        if not ok then finish(nil) end
+    end
+    function pump()
+        if not draw.fetch then return end
+        dormant=true
+        for _,j in jobs do j.rank=nil end
+        for target in views do
+            local v = camera(target)
+            for _,root in target.roots:peek() do
+                for _,pic in pictures(root) do
+                    if draw.images[pic.key]~=nil then continue end
+                    dormant=false
+                    local b=pic.box
+                    local rank=if b then score(v,b.x,b.y,b.w,b.h) else 1
+                    if rank==0 then continue end
+                    add(pic.key,false)
+                    local j=jobs[pic.key]
+                    j.rank=math.max(j.rank or 0,rank)
+                end
+            end
+        end
+        local pending={}
+        for key,j in jobs do
+            if j.started then continue end
+            if j.force then j.rank=4 end
+            if not j.rank then jobs[key]=nil else table.insert(pending,j) end
+        end
+        table.sort(pending,function(a,b)
+            return if a.rank==b.rank then a.seq<b.seq else a.rank>b.rank
+        end)
+        for _,j in pending do
+            if running>=3 or (j.rank==1 and running>=1) then break end
+            if big and large(j.key) then continue end
+            launch(j)
+        end
+    end
+    return function(key)
+        add(key,true)
+        schedule()
+    end
+end
+
+function M.preview(c,p)
+    local x,y,w,h=p[2],p[3],p[4],p[5]
+    c:rect(x,y,w,h,p[6])
+    for _,a in p[7] do c:rect(x+a[1],y+a[2],a[3],a[4],a[5]) end
+    -- Three blocks distinguish a pending frame from an empty design.
+    local unit=math.min(w,h)*0.055
+    for i=-1,1 do
+        c:rect(x+w/2+(i*1.65-0.5)*unit,y+h/2-0.5*unit,unit,unit,"#8a8e9bdd",unit/4)
+    end
+end
+
+function M.placeholder(c,x,y,w,h,r,fade,opacity,pending)
+    if w<=0 or h<=0 or opacity<=0 then return end
+    c:rect(x,y,w,h,fade(if pending then "#84899a42" else "#9366494a",opacity),r)
+    local unit = math.min(w,h,112)/9
+    local cx,cy=x+w/2,y+h/2
+    if pending then
+        for i=-1,1 do
+            c:rect(cx+(i*1.6-0.5)*unit,cy-unit/2,unit,unit,fade("#81899fdd",opacity),unit/2)
+        end
+    else
+        local ink=fade("#e59c5eff",opacity)
+        c:rect(cx-unit/2,cy-2*unit,unit,2.5*unit,ink,unit/4)
+        c:rect(cx-unit/2,cy+unit,unit,unit,ink,unit/2)
+    end
+end
+return M

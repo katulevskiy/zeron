@@ -45,3 +45,11 @@ local r, last = one(0)
 assert(last and r.id == "7")
 assert(pages(children, {}, 300000, {}, prepare, true)(0)==nil)
 print("Paging passed. Layout visits for 103 inputs:", before)
+-- The overview comes with two bodies. The next page can request distant
+-- screens first, even when document order puts them at the very end.
+local tail = {}
+local first = pages(children,ids,300000,tail,prepare,true,false,true)
+assert(first(0).id=="1" and first(1).id=="2" and first(2)==nil)
+assert(#tail==101 and tail[1]=="3")
+local focus = pages(children,ids,300000,{},prepare,true,true,false)
+assert(focus(0).id=="103" and focus(1).id=="102")

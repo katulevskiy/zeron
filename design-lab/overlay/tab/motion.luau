@@ -248,6 +248,7 @@ local function shown(): { string }
 	local seen, ids = {}, {}
 	for _, cv in canvases do
 		for _, r in roots_of(cv) do
+			if cv.roots.opening then break end
 			local inf = info(r)
 			if #inf.list > 0 then
 				for _, id in inf.list do
@@ -666,6 +667,10 @@ end
 -- API ------------------------------------------------------------------------
 
 -- The frame to draw for `id`, while a board draws; nil: the stored poster.
+function M.on_board(): boolean
+    return board_depth>0
+end
+
 function M.frame(id: string): any
 	if board_depth == 0 then
 		return nil

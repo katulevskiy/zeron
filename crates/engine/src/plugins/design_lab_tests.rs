@@ -1071,36 +1071,51 @@ async fn design_lab_pen_file() {
         .service_ok("scene", json!({"did":did,"max_bytes":50000000}))
         .await;
     assert!(full["more"].is_null());
-    let mut seen = std::collections::HashSet::new();
-    let mut request = json!({"did":did,"max_bytes":300000});
-    let start = std::time::Instant::now();
-    loop {
-        let page = lab.service_ok("scene", request.clone()).await;
-        let roots = page["roots"].as_array().unwrap();
-        for root in roots {
-            let id = root["id"].as_str().unwrap();
-            assert!(seen.insert(id.to_owned()), "duplicate root {id}");
-            assert!(
-                full["roots"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|item| item["id"] == id && item == root),
-                "scene changed for {id}"
-            );
+    // Change viewport priority after each response. Document paint order,
+    // coordinates and text must still match a complete scene.
+    for interactive in [false, true] {
+        let mut seen = std::collections::HashSet::new();
+        let mut request = json!({"did":did,"max_bytes":300000, "opening":interactive});
+        let start = std::time::Instant::now();
+        loop {
+            let page = lab.service_ok("scene", request.clone()).await;
+            if interactive {
+                assert_eq!(page["order"], full["order"]);
+                if seen.is_empty() && full["roots"].as_array().unwrap().len() > 6 {
+                    assert!(page["overview"].is_array());
+                    assert!(page["roots"].as_array().unwrap().len() <= 2);
+                }
+            }
+            let roots = page["roots"].as_array().unwrap();
+            for root in roots {
+                let id = root["id"].as_str().unwrap();
+                assert!(seen.insert(id.to_owned()), "duplicate root {id}");
+                assert!(
+                    full["roots"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|item| item["id"] == id && item == root),
+                    "scene changed for {id}"
+                );
+            }
+            if page["more"].is_null() {
+                break;
+            }
+            assert!(!roots.is_empty(), "paging must advance");
+            request["roots"] = page["more"].clone();
+            if interactive {
+                request["prioritized"] = json!(true);
+                request["roots"].as_array_mut().unwrap().reverse();
+            }
         }
-        if page["more"].is_null() {
-            break;
-        }
-        assert!(!roots.is_empty(), "paging must advance");
-        request["roots"] = page["more"].clone();
+        assert_eq!(seen.len(), full["roots"].as_array().unwrap().len());
+        eprintln!(
+            "{} scene roots across all pages in {:?}",
+            seen.len(),
+            start.elapsed()
+        );
     }
-    assert_eq!(seen.len(), full["roots"].as_array().unwrap().len());
-    eprintln!(
-        "{} scene roots across all pages in {:?}",
-        seen.len(),
-        start.elapsed()
-    );
     let saved = lab
         .service_ok("export", json!({"did":did,"format":"pen"}))
         .await;
