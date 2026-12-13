@@ -25,31 +25,25 @@ def prepare():
     if not src:
         raise ValueError("Run cargo fetch --locked --manifest-path apps/zgx/Cargo.toml first")
     base = HERE/'build'/('native-'+REV[:7])
-    local = base/'crates/zgx-script'
     if not (base/"vendor/mlua/Cargo.toml").exists():
         base.mkdir(parents=True,exist_ok=True)
         subprocess.run(['git','-C',src,'archive','--format=tar','-o',base/'src.tar',REV],check=True)
         subprocess.run(['tar','-C',base,'-xf',base/'src.tar'],check=True)
         (base/'src.tar').unlink()
 
-    manifest = local/"Cargo.toml"
     workspace = tomllib.loads((base/"Cargo.toml").read_text())["workspace"]["package"]
-    orig = subprocess.check_output(["git","-C",src,"show",REV+":crates/zgx-script/Cargo.toml"],text=True)
-    for k, v in sorted(workspace.items(), key=lambda pair: -len(pair[0])):
-        orig = orig.replace(k+".workspace = true",k+" = "+json.dumps(v))
-    # Cargo sees paths as new sources. Preserve the locked git identity for
-    # every transitive crate so override and application use one ZGX graph.
-    orig = re.sub(r'path = "\.\./[^"]+"', f'git = "https://github.com/zeronsh/zgx", rev = "{REV}"', orig)
-    if manifest.read_text() != orig:
-        manifest.write_text(orig)
-
-    gpu = base/"crates/zgx-gpu"
-    spec = subprocess.check_output(["git","-C",src,"show",REV+":crates/zgx-gpu/Cargo.toml"],text=True)
-    for k,v in sorted(workspace.items(),key=lambda pair:-len(pair[0])):
-        spec = spec.replace(k+".workspace = true",k+" = "+json.dumps(v))
-    spec = re.sub(r'path = "\.\./[^"]+"', f'git = "https://github.com/zeronsh/zgx", rev = "{REV}"', spec)
-    if (gpu/"Cargo.toml").read_text() != spec:
-        (gpu/"Cargo.toml").write_text(spec)
+    overrides = []
+    for crate in ("zgx-script", "zgx-gpu", "zgx-desktop"):
+        relative = f"crates/{crate}/Cargo.toml"
+        manifest = base/relative
+        spec = subprocess.check_output(["git","-C",src,"show",REV+":"+relative],text=True)
+        for k, v in sorted(workspace.items(), key=lambda pair: -len(pair[0])):
+            spec = spec.replace(k+".workspace = true",k+" = "+json.dumps(v))
+        # Preserve the locked git identity so all three overrides share one graph.
+        spec = re.sub(r'path = "\.\./[^"]+"', f'git = "https://github.com/zeronsh/zgx", rev = "{REV}"', spec)
+        if manifest.read_text() != spec:
+            manifest.write_text(spec)
+        overrides.append(str(manifest.parent))
 
     def update(name, replacements, crate="zgx-script"):
         path = 'crates/'+crate+'/src/'+name+'.rs'
@@ -73,7 +67,12 @@ def prepare():
     update("lower", [(anchor, (HERE/'middle.rs').read_text()+anchor)])
     import tile_patch
     update("canvas/tiles", tile_patch.EDITS, "zgx-gpu")
-    print("paths = "+json.dumps([str(local),str(gpu)]))
+    import pacing_patch
+    update("canvas", pacing_patch.BACKDROPS, "zgx-gpu")
+    update("application", pacing_patch.APPLICATION, "zgx-desktop")
+    update("lib", pacing_patch.LOADED)
+    update("elements_report", pacing_patch.ELEMENTS)
+    print("paths = "+json.dumps(overrides))
 
 
 if __name__ == "__main__":
