@@ -1,6 +1,12 @@
 """Present a complete canvas generation while shader frames are streaming."""
 
 EDITS = [
+    # A font or image arriving during a gesture used to block for an entire
+    # 120 Hz refresh per canvas. Reuse existing tiles while workers catch up.
+    ("const CHANGE_WAIT: Duration = Duration::from_millis(8);",
+     "const CHANGE_WAIT: Duration = Duration::from_millis(1);"),
+    ("const UPLOAD_BUDGET: Duration = Duration::from_millis(4);",
+     "const UPLOAD_BUDGET: Duration = Duration::from_millis(2);"),
     ("    drawing: Arc<Canvas>,", """    drawing: Arc<Canvas>,
     // Keep the last complete presentation until every visible tile of a
     // changed drawing has landed. Never block a camera move on those jobs.
