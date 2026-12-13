@@ -3,19 +3,27 @@ local M = {}
 
 -- Send pictures one at a time. A project can be much larger than a single
 -- service message. Never retransmit the image bytes as document metadata.
-function M.open(zeron, ready)
+function M.open(zeron, ready, ticket, penOnly)
+	local service = zeron.service()
+	local function endPicker(action)
+		if ticket then
+			service:call("pen_picker", {action=action, ticket=ticket}):after(function() end, function() end)
+		end
+	end
 	local function fail(why)
+		endPicker("fail")
 		zeron.toast("Open design · " .. tostring(why))
 	end
-	local service = zeron.service()
 	ui.open_files({ title = "Open design", pen_assets = true }):after(function(files)
 		local f = files and files[1]
 		if not f then
+			endPicker("cancel")
 			return
 		end
 		local filename = if type(f) == "table" then f.name or "" else ""
 		local ext = filename:lower():match("%.([a-z]+)$")
 		local pen = ext == "pen" or filename:lower():match("%.pen%.json$")
+		if (ticket or penOnly) and not pen then return fail("Select a .pen file") end
 		local artifact = if ext == "html" or ext == "htm" then "html" elseif ext == "zip" then "zip" else nil
 		local name = if pen then filename:sub(1, if ext == "pen" then -5 else -10) else filename:gsub("%.[%w]+$", "")
 		local pending = if artifact then ui.read_file(f, { base64 = true }) else ui.read_file(f)
@@ -44,7 +52,10 @@ function M.open(zeron, ready)
 					if #assets > 0 then
 						args.assets = assets
 					end
-					service:call("import", args, { timeout = 120 }):after(ready, fail)
+					if ticket then
+						args.ticket, args.action, args.source = ticket, "import", nil
+					end
+					service:call(if ticket then "pen_picker" else "import", args, { timeout = 120 }):after(ready, fail)
 				else
 					service:call("image_put", { base64 = item.data }, { timeout = 60 }):after(function(img)
 						table.insert(assets, { url = item.url, key = img.key })
@@ -58,6 +69,42 @@ function M.open(zeron, ready)
 			nextItem(1)
 		end, fail)
 	end, fail)
+end
+
+function M.listen(zeron, kind)
+	local service = zeron.service()
+	local function show(e, fallbackPage)
+		local title = e.name or "Design"
+		if not utf8.len(title) then title = "Design" end
+		local tab = {kind=kind, title=title, icon="palette", data={key=e.did,did=e.did}}
+		if utf8.len(tab.title) > 80 then tab.title = tab.title:sub(1, utf8.offset(tab.title, 80) - 1) .. "…" end
+		if e.chat then tab.session = e.chat else tab.page = {plugin="design-lab",id=fallbackPage} end
+		ui.invoke("plugin.design-lab.open_tab", tab)
+	end
+	ui.command {
+		id="open-pen", title="Open .pen project…", menu="File",
+		run=function()
+			local panel = zeron.context("panel")
+			M.open(zeron, function(result)
+				if not result.did then return end
+				show({chat=panel and panel.session, did=result.did, name=result.name}, "workspace")
+				if result.warnings and result.warnings[1] then zeron.toast(result.warnings[1]) end
+			end, nil, true)
+		end,
+	}
+	service:on("pen_picker", function(e)
+		service:call("pen_picker", {action="claim", ticket=e.ticket}):after(function(reply)
+			if not reply.accepted then return end
+			M.open(zeron, function(result)
+				if result.error then zeron.toast(result.error) end
+				if result.warnings and result.warnings[1] then zeron.toast(result.warnings[1]) end
+			end, e.ticket)
+		end, function() zeron.toast("Could not open the Pen picker") end)
+	end)
+	service:on("pen_opened", function(e)
+		-- The active route may have changed while the picker was open.
+		show(e, "designs")
+	end)
 end
 
 function M.archive(uiHost, service, file, name, result, done, fail)

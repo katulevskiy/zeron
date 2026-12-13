@@ -1,4 +1,4 @@
-// Read companions only during the explicit Pen project picker. Never grant
+// Read companions for a user-selected Pen project or explicit CLI path. Never grant
 // chosen() access to siblings or let a service supply a filesystem path.
 #[cfg(target_os = "linux")]
 mod pen_assets {
@@ -61,8 +61,18 @@ mod pen_assets {
             .ok()
     }
 
+    #[allow(dead_code)] // Only the desktop picker needs the companions alone.
     pub(super) fn read(path: &Path) -> Option<Vec<(String, String)>> {
-        let parent = File::open(path.parent()?).ok()?;
+        project(path).map(|(_, files)| files)
+    }
+
+    pub(super) fn project(path: &Path) -> Option<(String, Vec<(String, String)>)> {
+        let directory = path.parent()?;
+        let parent = File::open(if directory.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            directory
+        }).ok()?;
         let doc = child(&parent, path.file_name()?.to_str()?, false)?;
         let meta = doc.metadata().ok()?;
         if !meta.is_file() || meta.len() > 24 * MB {
@@ -70,6 +80,9 @@ mod pen_assets {
         }
         let mut text = String::new();
         doc.take(24 * MB + 1).read_to_string(&mut text).ok()?;
+        if text.len() as u64 > 24 * MB {
+            return None;
+        }
         let mut names = BTreeSet::new();
         references(
             &serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?,
@@ -104,6 +117,6 @@ mod pen_assets {
             };
             result.push((url, data));
         }
-        Some(result)
+        Some((text, result))
     }
 }

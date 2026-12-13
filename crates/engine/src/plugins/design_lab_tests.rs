@@ -392,6 +392,7 @@ async fn design_lab_runs_through_the_engine() {
         .collect();
     for name in [
         "design_execute",
+        "design_import_pen",
         "design_state",
         "design_guide",
         "design_library",
@@ -1042,9 +1043,10 @@ async fn design_lab_pen_file() {
         }
     }
     let reply = lab
-        .service(
-            "import",
-            json!({"format":"pen","name":"Market","text":text,"assets":refs}),
+        .tool(
+            "design_import_pen",
+            json!({"name":"Market","text":text,"assets":refs}),
+            Some(CHAT),
         )
         .await;
     assert_eq!(reply["ok"], true, "import: {}", reply["message"]);
@@ -1054,8 +1056,11 @@ async fn design_lab_pen_file() {
         assets.len(),
         made["warnings"]
     );
-    assert!(made["images"].is_null());
+    assert!(made["missingImages"].is_null());
+    assert_eq!(made["status"], "imported");
     let did = &made["did"];
+    let state = lab.tool_ok("design_state", json!({}), Some(CHAT)).await;
+    assert_eq!(&state["open"][0]["did"], did);
     let scene = lab
         .service_ok("scene", json!({"did":did,"max_bytes":500000}))
         .await;
@@ -1372,4 +1377,42 @@ async fn design_lab_targeted_assets() {
     assert_eq!(reply["status"], "failed");
     assert!(same_color(&lab.fill_of(did, hero).await, "#123456"));
     lab.assert_source_untouched();
+}
+
+#[tokio::test]
+#[ignore = "requires DESIGN_LAB_PLUGIN"]
+async fn design_lab_import_pen_in_chat() {
+    let lab = lab(true).await;
+    let tool = "design_import_pen";
+    let pen = r##"{"version":"2.26","children":[{"id":"banner","type":"frame","width":200,"height":90,"fill":"#123456"}]}"##;
+    for args in [
+        json!({"text":"{bad json"}),
+        json!({"text":"<svg/>"}),
+        json!({"text":"{}"}),
+        json!({"path":"/etc/passwd"}),
+        json!({"ticket":"not-a-ticket"}),
+    ] {
+        let rejected = lab.tool_ok(tool, args, Some(CHAT)).await;
+        assert!(rejected["error"].is_string(), "{rejected}");
+    }
+    let result = lab
+        .tool_ok(tool, json!({"text":pen,"name":"From chat"}), Some(CHAT))
+        .await;
+    assert_eq!(result["status"], "imported", "{result}");
+    assert_eq!(result["name"], "From chat");
+    let did = result["did"].as_str().unwrap();
+    let state = lab.tool_ok("design_state", json!({}), Some(CHAT)).await;
+    assert_eq!(state["open"][0]["did"], did);
+    assert_eq!(state["open"][0]["version"], result["version"]);
+    let other = lab
+        .tool_ok("design_state", json!({}), Some(OTHER_CHAT))
+        .await;
+    assert!(other["open"][0].is_null());
+    let out = lab
+        .service_ok("export", json!({"did":did,"format":"pen"}))
+        .await;
+    assert_eq!(out["text"], pen);
+    let updated = lab.execute_ok(json!({"expectedVersion":result["version"], "snippet":r#"Update("banner", {name="Changed"})"#}),Some(CHAT)).await;
+    assert_eq!(updated["design"]["did"], did);
+    assert_eq!(lab.version_of(did).await, 1);
 }

@@ -139,6 +139,13 @@ enum DaemonCommand {
 pub enum PluginCommand {
     #[command(about = "Connect the optional local Design Lab renderer over standard input/output.")]
     DesignRenderer,
+    #[command(about = "Import an editable .pen project in Design Lab, or open the picker without a file.")]
+    DesignImport {
+        #[arg(value_parser = absolute_path, help = "Local .pen document, with its linked project assets on Linux.")]
+        path: Option<std::path::PathBuf>,
+        #[arg(long, help = "Name for the imported copy.")]
+        name: Option<String>,
+    },
     #[command(about = "Attach a local image to a Design Lab document and print its image fill.")]
     DesignImage {
         #[arg(help = "The document ID returned by design_state.")]

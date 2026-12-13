@@ -60,6 +60,23 @@ def build():
               'label = if c.id == "panel-open-design" then c.label else locale.t(c.label), key = c.key,')
         # Copy only the foreground board across New Chat -> actual session.
         # The project can still keep its own independent collection of tabs.
+        commands = "chat/zeron_commands"
+        patch(commands, 'M.CATALOG = {', '''M.CATALOG = {
+    { name = "pen", detail = "Open a .pen project in Design Lab", chat = false },''')
+        patch(commands, 'if c.chat and not in_chat then', '''if c.name == "pen" and not require("@app/screens/panel/board").available() then
+            continue
+        end
+        if c.chat and not in_chat then''')
+        patch(commands, 'detail = locale.s(`chat.zeron_commands.{c.name}`),',
+              'detail = if c.name == "pen" then c.detail else locale.s(`chat.zeron_commands.{c.name}`),')
+        patch(commands, 'if name == "model" then', '''if name == "pen" then
+        ui.invoke("app.run_menu_command", "design-lab/open-pen")
+    elseif name == "model" then''')
+        # Local file selection also works on New Chat without an agent catalog.
+        patch("chat/completions", 'elseif given["/"] == nil then', '''elseif given["/"] == nil then
+            for _, row in ZeronCommands.rows({}, b.in_chat()) do
+                if row.zeron == "pen" then given["/"] = { row } end
+            end''')
         composer = "chat/composer"
         patch(composer, 'local warm = Warm.bind {', """local feedback = require("@app/screens/panel/feedback")
     feedback.bind(function()

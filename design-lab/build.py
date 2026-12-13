@@ -131,6 +131,7 @@ serve("import", function(args)'''),
         end)
     end)
 end
+require("./tab/project_files").listen(zeron, KIND)
 
 ''')])
     patch(root, "service", [
@@ -205,6 +206,9 @@ def manifest(root):
               examples="boolean", index="integer", offset="integer", limit="integer"), []),
         ("design_timeline", "Read animation tracks by did. To replace, pass expected=revision and data as timeline JSON (see design_guide).",
          dict(did="string", data="string", expected="string"), ["did"]),
+        ("design_import_pen", "Open a .pen project in this chat. No arguments opens the desktop picker with linked assets. "
+         "If pending, call again with ticket. Or pass inline Pen JSON as text. For a local path use the bundled CLI zeron plugin design-import FILE.pen. Returns did and version.",
+         dict(text="string", name="string", ticket="string"), []),
         ("design_svg", "Insert editable SVG markup inside an existing frame using did, target and expectedVersion. Omit all three to create a design.",
          dict(svg="string", name="string", did="string", target="string", expectedVersion="integer"), ["svg"]),
         ("design_generate", "Poll a Generate ticket for automatic placement status. Or submit prompt to a configured local model, then poll ticket to retrieve a fill (with did) or a new design (without did).",

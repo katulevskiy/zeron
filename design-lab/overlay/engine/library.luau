@@ -127,13 +127,17 @@ function M.install(z, serve, emit, held, exclusive, tell_changed)
             emit("designs", {})
             return {did=d.did,name=d.name,warnings=warnings,version=d.version}
         end
-        if args.format == "svg" or string.match(args.text, "^%s*<") then
+        if not args.penOnly and (args.format == "svg" or string.match(args.text, "^%s*<")) then
             local design, warnings = require("./svg").fromSvg(args.text)
             assert(design, warnings[1] or "Invalid SVG")
             return create(args.name or "Imported vector", design, warnings)
         end
         local doc = z.json.decode((args.text:gsub("^\239\187\191","")))
         assert(type(doc) == "table", "Expected a JSON design document")
+        if args.penOnly then
+            assert((type(doc.children) == "table" and tostring(doc.version):match("^2%."))
+                or (type(doc[1]) == "table" and doc[1].type), "Expected a Pen document")
+        end
         if doc.format == "zeron-review/1" then
             local d, warnings = Review.unpack(doc, args.name)
             emit("designs", {})
@@ -146,6 +150,8 @@ function M.install(z, serve, emit, held, exclusive, tell_changed)
         end
         return nil
     end
+
+    require("./import_pen")(z, serve, emit, M.import)
 
     local function packedShader(url)
         for _, row in entries do

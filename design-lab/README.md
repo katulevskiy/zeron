@@ -24,7 +24,11 @@ The launcher uses `~/.local/share/zeron-design-lab` for its own workspace, a loc
 
 ## Open and export a Pen project
 
-Select **Designs → Open .pen…** and choose the document. This creates an editable local copy. Keep the original next to its asset folders. The Linux Lab picker reads only referenced files directly in `images/` (PNG, JPEG, WebP, GIF), `shaders/` (GLSL) and `scripts/` (JS). It skips symlinks and remote resources. The automatic lookup handles up to 512 references and 32 MiB of companions per document, with 15 MiB per image and 1 MiB per text file. A missing image can be linked separately. Rebuild the Lab host with `design-lab/setup.sh` when upgrading from a checkout without this picker.
+Type `/pen` in the Lab composer and select **Open a .pen project in Design Lab**. This opens the local picker without sending a prompt. If an agent already has a command called `pen`, choose `/zeron:pen`.
+
+Agents can call `design_import_pen` without arguments for the picker or supply the JSON string as `text` with an optional `name`. On `pending`, repeat the call with just the returned `ticket` until `imported` or `cancelled`. Use the returned `did` for edits. For files already accessible to a Lab agent, the bundled CLI accepts `zeron plugin design-import FILE.pen [--name NAME]`. It reads companions locally on Linux and uses the agent’s `ZERON_CHAT_ID` to open the result in its chat. The plugin itself has no arbitrary path access.
+
+Alternatively, select **Designs → Open .pen…** and choose the document. This creates an editable local copy. Keep the original next to its asset folders. The Linux Lab picker reads only referenced files directly in `images/` (PNG, JPEG, WebP, GIF), `shaders/` (GLSL) and `scripts/` (JS). It skips symlinks and remote resources. The automatic lookup handles up to 512 references and 32 MiB of companions per document, with 15 MiB per image and 1 MiB per text file. A missing image can be linked separately. Rebuild the Lab host with `design-lab/setup.sh` when upgrading from a checkout without this picker.
 
 The two buttons beside the design name save copies. **.pen** saves the document alone and keeps relative links. Choose **.zip** to include the available assets, particularly after adding local images or library shaders. Extract the ZIP first and open the enclosed `.pen` in Pen or Design Lab. The ordinary ZIP importer expects HTML. Both export actions also appear in **Ctrl+P**.
 

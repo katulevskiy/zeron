@@ -2,6 +2,9 @@ use serde_json::{Value, json};
 use zeron_cli::{PluginCommand, TemplateCommand};
 use zeron_rpc::methods;
 
+#[cfg(target_os = "linux")]
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../design-lab/pen_assets.rs"));
+
 pub(crate) async fn connect(
     ipc_port: u16,
     data_dir: &std::path::Path,
@@ -142,6 +145,9 @@ pub async fn run(
     let client = connect(ipc_port, data_dir).await?;
     let call = |method: &'static str, params: Value| call(&client, method, params);
     match command {
+        PluginCommand::DesignImport { path, name } => {
+            import_pen(&client, path, name).await?;
+        }
         PluginCommand::DesignRenderer => {
             use std::io::{BufRead, Write};
             // No network listener or plugin-provided process/path. The local
@@ -348,6 +354,89 @@ fn plain(error: zeron_rpc::RpcError) -> String {
             "This Zeron is too old for plugins. Update it first.".into()
         }
         other => other.to_string(),
+    }
+}
+
+async fn import_pen(
+    client: &zeron_rpc::RpcClient,
+    path: Option<std::path::PathBuf>,
+    name: Option<String>,
+) -> anyhow::Result<()> {
+    let mut args = json!({});
+    if let Some(path) = path {
+        anyhow::ensure!(
+            path.extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("pen")),
+            "Choose a .pen file"
+        );
+        let suggested = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Imported design");
+        args["name"] = json!(suggested);
+        // The CLI owns the file selection. Pass only contents to the plugin,
+        // in the same bounded per-image messages the desktop picker uses.
+        #[cfg(target_os = "linux")]
+        let (text, files) = pen_assets::project(&path).ok_or_else(|| {
+            anyhow::anyhow!("Choose a readable, regular .pen JSON file up to 24 MiB")
+        })?;
+        #[cfg(not(target_os = "linux"))]
+        let (text, files) = {
+            anyhow::ensure!(
+                path.is_file() && path.metadata()?.len() <= 24 << 20,
+                "Choose a .pen file up to 24 MiB"
+            );
+            (
+                std::fs::read_to_string(path)?,
+                Vec::<(String, String)>::new(),
+            )
+        };
+        let mut assets = Vec::new();
+        for (url, data) in files {
+            if url.trim_start_matches("./").starts_with("images/") {
+                let reply = call(client, methods::CALL_PLUGIN_SERVICE, json!({
+                    "plugin":"design-lab", "method":"image_put", "args":{"base64":data}, "timeout":60
+                })).await?;
+                let key = reply["value"]["key"].as_str().ok_or_else(|| {
+                    anyhow::anyhow!("Unable to import {url}: {}", reply["message"])
+                })?;
+                assets.push(json!({"url":url,"key":key}));
+            } else {
+                assets.push(json!({"url":url,"data":data}));
+            }
+        }
+        args["text"] = Value::String(text);
+        args["assets"] = Value::Array(assets);
+    }
+    if let Some(name) = name {
+        args["name"] = Value::String(name);
+    }
+    let chat = std::env::var("ZERON_CHAT_ID")
+        .ok()
+        .filter(|v| !v.is_empty());
+    loop {
+        let response = call(
+            client,
+            methods::CALL_PLUGIN_TOOL,
+            json!({
+                "plugin":"design-lab", "tool":"design_import_pen","chatId":chat,"args":args
+            }),
+        )
+        .await?;
+        anyhow::ensure!(response["ok"] == true, "{}", response["message"]);
+        let result = &response["value"];
+        if let Some(error) = result["error"].as_str() {
+            anyhow::bail!("{error}");
+        }
+        if result["status"] != "pending" {
+            println!("{result}");
+            return Ok(());
+        }
+        let ticket = result["ticket"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Missing picker ticket"))?;
+        args = json!({"ticket":ticket});
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     }
 }
 
