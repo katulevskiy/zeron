@@ -116,3 +116,83 @@ fn partial_tile_remainders_never_double_paint_translucent_pixels() {
         }
     }
 }
+
+#[test]
+fn large_edit_uploads_in_budget_and_the_visible_change_is_atomic() {
+    let mut cache = CanvasCache::default();
+    let node = node();
+    let first = board(30);
+    let next = board(210);
+    let v = view(-80., -140., 1.);
+    cache
+        .get_panned(node, &first, view(0., 0., 1.), W, H, 1., false)
+        .unwrap();
+    cache.get_panned(node, &first, v, W, H, 1., false).unwrap();
+    let original = settled(&mut cache, node, &first, v, 1.);
+    let mut uploaded: std::collections::HashSet<_> = original.iter().map(|(r, _)| r.id).collect();
+    let visible = |items: &[(Raster, Placement)]| {
+        items
+            .iter()
+            .filter(|(_, p)| p.rect[2] > 0.)
+            .map(|(r, _)| r.id)
+            .collect::<Vec<_>>()
+    };
+    let old_ids = visible(&original);
+    assert!(old_ids.len() >= 4);
+    let mut batches = 0;
+    for frame in 1..500 {
+        cache.tile_uploaded(frame, Duration::from_millis(1));
+        assert_eq!(cache.tile_uploads(frame), 1);
+        let mut out = Vec::new();
+        let pending = cache
+            .get_tiles(node, &next, v, W, H, 1., false, frame, &mut out)
+            .unwrap();
+        let added = out.iter().filter(|(r, _)| uploaded.insert(r.id)).count();
+        assert!(added <= 1, "one upload left but the edit submitted {added}");
+        batches += added;
+        if !pending {
+            assert!(batches >= 4);
+            assert!(same(&composed(&out, 1.), &raster(&next, v, [0, 0], 1.), 1.));
+            return;
+        }
+        assert_eq!(visible(&out), old_ids);
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    panic!("the edit never appeared");
+}
+
+#[test]
+fn moving_the_camera_interrupts_an_edit_and_settles_on_the_latest_drawing() {
+    let mut cache = CanvasCache::default();
+    let node = node();
+    let first = board(30);
+    let edited = board(100);
+    let newest = board(210);
+    let v = view(-80., -140., 1.);
+    cache
+        .get_panned(node, &first, view(0., 0., 1.), W, H, 1., false)
+        .unwrap();
+    cache.get_panned(node, &first, v, W, H, 1., false).unwrap();
+    let _ = settled(&mut cache, node, &first, v, 1.);
+    cache.tile_uploaded(1, Duration::from_millis(3));
+    for change in [&edited, &newest] {
+        assert!(
+            cache
+                .get_tiles(node, change, v, W, H, 1., false, 1, &mut Vec::new())
+                .unwrap()
+        );
+        assert!(cache.pyramids[&node].assembling);
+    }
+    let moved = view(-120., -165., 1.);
+    cache
+        .get_tiles(node, &newest, moved, W, H, 1., false, 2, &mut Vec::new())
+        .unwrap();
+    assert!(!cache.pyramids[&node].assembling);
+    assert!(Arc::ptr_eq(&cache.pyramids[&node].drawing, &newest));
+    let out = settled(&mut cache, node, &newest, moved, 1.);
+    assert!(same(
+        &composed(&out, 1.),
+        &raster(&newest, moved, [0, 0], 1.),
+        1.
+    ));
+}

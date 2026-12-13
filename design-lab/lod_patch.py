@@ -48,7 +48,7 @@ def edits(source):
 """),
         ("            if !is_empty(shows) {\n                let [i0, j0, i1, j1]",
          "            if !preview && !is_empty(shows) {\n                let [i0, j0, i1, j1]"),
-        ("        if p.assembling && let Some(at) = current {", """        // Display at the actual zoom. Project intermediate tiles using
+        ("        p.assembling = false;", """        // Display at the actual zoom. Project intermediate tiles using
         // scaled_part, including the fractional pan and edge clamping.
         let view = camera;
         let (current, shift, cells) = if preview {
@@ -56,14 +56,15 @@ def edits(source):
             (None, [0, 0], shown)
         } else { (current, shift, cells) };
 
-        // A complete scaled viewport stays in place while the exact
-        // replacement uploads in small batches. Make this an atomic swap,
-        // never a checkerboard of sharp and soft squares. An uncovered
-        // viewport must keep filling in immediately instead.
-        if stable && same && !p.assembling && p.covered && !preview
-            && p.presented.iter().any(|(_, place)| place.scaled)
-            && let Some(at) = current
-        {
+        // Stage edits, incoming assets and zoom refinements against the
+        // same per-frame budget. Hold the previous presentation until the
+        // entire visible replacement is ready. Camera motion interrupts
+        // this immediately, and incomplete zoom previews can fill gaps.
+        let refine = same && p.covered && p.presented.iter().any(|(_, place)| place.scaled);
+        let mut staged = 0;
+        if stable && (p.assembling || refine) && let Some(at) = current {
+            p.take_landed(clock);
+            let start = out.len();
             let level = &p.levels[at];
             let mut budget = self.tile_uploads(frame);
             let mut pending = false;
@@ -92,8 +93,13 @@ def edits(source):
                 self.pyramids.insert(node, p);
                 return Ok(true);
             }
+            // The last uploads are submitted as visible draws below.
+            // Reserve their budget before considering any backdrop work.
+            staged = out.len() - start;
+            out.truncate(start);
         }
-        if p.assembling && let Some(at) = current {"""),
+        p.assembling = false;"""),
+        ("        let mut fresh = 0;\n        let most", "        let mut fresh = staged;\n        let most"),
         ('        p.shown.clear();\n        let full', '''        p.shown.clear();
         p.covered = true;
         let full'''),

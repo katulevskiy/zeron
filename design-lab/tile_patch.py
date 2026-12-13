@@ -29,29 +29,11 @@ EDITS = [
         p.assembling = stable && (redrawn || p.assembling);
         p.viewport = viewport;"""),
     ("            if redrawn && !wait && hot > 0 {", """            if redrawn && !wait && hot > 0 && !p.assembling {"""),
-    ("        // What shows, cell by cell: the level's tile, else another's, else", """        if p.assembling && let Some(at) = current {
-            p.take_landed(clock);
-            let layer = &p.levels[at];
-            if cells.iter().any(|c| {
-                !layer.tiles.get(c).is_some_and(|t| !t.stale)
-                    && !p.failed.contains(&(view.scale.to_bits(), c.0, c.1))
-            }) {
-                // Reuse the old placements as a unit. Texture ages and
-                // retirement advance only when a new batch is presented.
-                for (r, place) in &p.presented {
-                    out.push((Raster { id: r.id, pixels: r.pixels.clone() }, *place));
-                }
-                self.pyramids.insert(node, p);
-                return Ok(true);
-            }
-        }
-        let commit = p.assembling && current.is_some();
-        p.assembling = false;
+    ("        // What shows, cell by cell: the level's tile, else another's, else", """        p.assembling = false;
         let newer = !Arc::ptr_eq(canvas, requested);
         if newer { wake_at(now); }
         let first = out.len();
         // What shows, cell by cell: the level's tile, else another's, else"""),
-    ("        let most = match wait || rescaled {", """        let most = match wait || rescaled || commit {"""),
     ("        // The backdrop's pieces not uploaded yet, with what the frame has", """        p.presented.clear();
         for (r, place) in &out[first..] {
             p.presented.push((Raster { id: r.id, pixels: r.pixels.clone() }, *place));
