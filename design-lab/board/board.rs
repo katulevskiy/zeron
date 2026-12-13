@@ -605,6 +605,13 @@ impl Engine {
             && old.drawing.ptr_eq(&Arc::downgrade(c))
             && r.images.contains_key(&old.marker.id())
         {
+            // A texture hit is still an active view. Keep its previous drawing
+            // available for the next streamed frame, even if several display
+            // frames passed between updates. Otherwise large boards repeatedly
+            // fall back to tiles while the same labels are measured again.
+            if let Some((_, last_seen)) = self.recent.get_mut(&id) {
+                *last_seen = r.image_frame;
+            }
             r.image_drawn.insert(old.marker.id(), r.image_frame);
             return Some(ResultKind::Ready(old.marker.id()));
         }
@@ -873,6 +880,84 @@ impl GpuRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires a headless GPU adapter"]
+    fn idle_board_keeps_text_when_a_streamed_image_changes() {
+        let mut gpu = GpuRenderer::new(64, 64).unwrap();
+        gpu.offscreen_waits = false;
+        let id = Scene::new(64., 64.).root();
+        let view = CanvasView {
+            x: 0.,
+            y: 0.,
+            scale: 1.,
+        };
+        let bounds = Rect::new(0., 0., 64., 64.);
+        let mut stats = GpuStats::default();
+        let frame = |red, label: &str| {
+            let mut layer = Canvas::new();
+            layer.image(
+                Arc::new(ImageData::new(1, 1, vec![red, 0, 0, 255]).unwrap()),
+                Rect::new(0., 0., 16., 16.),
+                zgx::style::ObjectFit::Fill,
+                0.,
+                1.,
+            );
+            // Cross the cold-layout limit, with just one label on screen.
+            for i in 0..385 {
+                layer.text(CanvasText {
+                    text: label.into(),
+                    x: 2.,
+                    y: 36. + i as f32 * 32.,
+                    size: 16.,
+                    color: Color(255, 255, 255, 255),
+                    font: Default::default(),
+                    anchor: TextAnchor::Start,
+                    baseline: TextBaseline::Top,
+                    width: f32::INFINITY,
+                    known_size: KnownSize::NONE,
+                });
+            }
+            let mut c = Canvas::new();
+            c.extend(&layer);
+            c.raster_text();
+            Arc::new(c)
+        };
+        let first = frame(20, "Market");
+        gpu.canvases.text.lock().unwrap().boxes(&first);
+        let key = gpu
+            .lab_board_draw(id, &first, view, bounds, &mut stats)
+            .unwrap()
+            .unwrap();
+        let pixels = gpu
+            .read_texture(gpu.images[&key].2.as_ref().unwrap())
+            .unwrap();
+        for _ in 0..12 {
+            gpu.image_frame += 1;
+            assert_eq!(
+                gpu.lab_board_draw(id, &first, view, bounds, &mut stats),
+                Some(Some(key))
+            );
+        }
+        drop(first);
+        gpu.image_frame += 1;
+        let next = frame(220, "Market");
+        let key2 = gpu
+            .lab_board_draw(id, &next, view, bounds, &mut stats)
+            .expect("image-only update must stay on the direct path")
+            .unwrap();
+        let updated = gpu
+            .read_texture(gpu.images[&key2].2.as_ref().unwrap())
+            .unwrap();
+        assert_ne!(&pixels[..4], &updated[..4]);
+        assert!(pixels[32 * 64 * 4..].iter().any(|&v| v != 0));
+        assert_eq!(&pixels[32 * 64 * 4..], &updated[32 * 64 * 4..]);
+        // A real text edit still needs fresh measurements.
+        assert!(
+            gpu.lab_board_draw(id, &frame(220, "Changed"), view, bounds, &mut stats)
+                .is_none()
+        );
+    }
+
     #[test]
     fn bounds_and_centred_images() {
         use zgx::style::ObjectFit::*;
