@@ -34,7 +34,7 @@ end
 
 local function common(text)
     for _,s in {"did=d1", "Board", "design_state", "expectedVersion", "generation (worker, localImage, busy)",
-            "Do not use Pen or any other provider.", "Brief: "} do has(text, s) end
+            "latest returned version", "Brief: "} do has(text, s) end
     for _,s in {"design-image", "zeron plugin", "on-device model"} do lacks(text, s) end
 end
 
@@ -46,6 +46,7 @@ common(svg)
 for _,s in {"Selected layers: frame-7", 'design_svg {did="d1", target="frame-7", expectedVersion, svg}', "inside that frame"} do has(svg, s) end
 lacks(svg, "Generate(")
 lacks(svg, "GPT Image")
+has(svg, "Use no external provider for SVG")
 
 -- SVG with no selection makes a frame, still targeted
 selected = {}
@@ -66,11 +67,22 @@ selected = {"hero", "logo"}
 run("Draft image request for agent…")
 local img = composed[#composed]
 common(img)
-for _,s in {'Generate("hero", <brief>, "image") and Generate("logo", <brief>, "image")', "design_execute on did=d1",
+for _,s in {'Generate("hero", brief, "image")\nGenerate("logo", brief, "image")', "design_execute on did=d1",
         "design_generate {ticket}", "applies itself unless the layer changed", 'status="needs_agent"',
         "enabled in this chat and I authorized it", 'design_media {did="d1", base64, target=<layer>, expectedVersion}',
         "ask me for a local image"} do has(img, s) end
 lacks(img, "design_svg")
+lacks(img, "Do not use Pen or any other provider")
+has(img, "unless GPT Image is authorized")
+local snippet = assert(img:match("(Generate%(.-%)\nGenerate%(.-%))\n"))
+local targets = {}
+local f = assert(loadstring(snippet))
+setfenv(f, {brief="sample",Generate=function(id, prompt, kind)
+    assert(prompt == "sample" and kind == "image")
+    table.insert(targets, id)
+end})
+f()
+assert(table.concat(targets, ",") == "hero,logo")
 
 selected = {}
 run("Draft image request for agent…")
