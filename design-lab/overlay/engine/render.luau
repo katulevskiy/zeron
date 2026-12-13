@@ -7,7 +7,15 @@
 -- local generator on that machine; without that offer nothing is generated.
 -- A prompt is handed only to the worker; status replies carry the ticket and
 -- a state, never the prompt or anything else from the job.
+--
+-- Returns `artifact` and a controller for automatic requests (design_execute's
+-- Generate): controller.enqueue(args, onDone) queues a bounded number of jobs
+-- behind that one image slot; each result is handed to onDone(base64) in a
+-- task of its own (never inside the worker's reply, never under a lock held
+-- here) and its returned fields become the ticket's terminal status.
 return function(z, serve, lookup, accept, live)
+    -- (tests drive a virtual clock; the service has no test_clock)
+    local now: () -> number = if type(z.test_clock) == "function" then z.test_clock else os.time
     local current, serial = nil, 0
     local image = nil         -- the job queued or generating, if any
     local jobs = {}           -- ticket -> job, until collected or expired
@@ -15,25 +23,28 @@ return function(z, serve, lookup, accept, live)
     -- For live frames: "none" when no worker polls (answered at once, never
     -- queued), "busy" while it renders an export (it polls again after).
     local function worker_state()
-        if current and current.taken and os.time() - current.start < 26 then return "busy" end
+        if current and current.taken and now() - current.start < 26 then return "busy" end
         -- (a first compile can keep a working renderer from polling for seconds)
-        if os.time() - worker.seen > 10 then return "none" end
+        if now() - worker.seen > 10 then return "none" end
         return "ok"
     end
     local nextFrame, complete, wanted = require("./stream")(z, serve, lookup, worker_state)
     local LIVE_HOLD = 0.03    -- render_next waits this long for a live frame
     local IMAGE_ROW = {title="Generated image"}
     local NO_WORKER = "Start the local renderer with node design-lab/shaders/worker.cjs"
+    local pending = {}        -- automatic image jobs waiting for the slot, oldest first
+    local deliver, promote    -- (automatic queue, defined below)
 
     serve("render_next", function(args)
-        worker.seen = os.time()
+        worker.seen = now()
         worker.images = type(args) == "table" and args.images == true
         if current and not current.taken then
             current.taken = true
             return current.request
         end
+        promote()
         if image and not image.taken and not image.reply and worker.images then
-            image.taken, image.taken_at = true, os.time()
+            image.taken, image.taken_at = true, now()
             return image.request
         end
         if type(args) == "table" and args.live then
@@ -58,11 +69,12 @@ return function(z, serve, lookup, accept, live)
         return {idle=true}
     end, true)
     serve("render_result", function(args)
-        worker.seen = os.time()
+        worker.seen = now()
         if complete(args) then
             -- Reuse the reply for the next ready frame. Regular jobs still
             -- take precedence and idle renderers resume the normal poll.
-            if args.more and not (current and not current.taken) and not (image and not image.taken) then
+            if args.more and not (current and not current.taken) and not (image and not image.taken)
+                and not (worker.images and #pending > 0) then
                 local ready = nextFrame()
                 if ready then return ready end
             end
@@ -73,11 +85,17 @@ return function(z, serve, lookup, accept, live)
             return {accepted=true}
         end
         if image and image.taken and not image.reply and args.ticket == image.request.ticket then
+            if image.auto then
+                local job = image
+                image = nil
+                deliver(job, args)
+                return {accepted=true}
+            end
             image.reply = {
                 base64=if type(args.base64) == "string" and args.base64 ~= "" then args.base64 else nil,
                 error=if type(args.error) == "string" then string.sub(args.error, 1, 200) else nil,
             }
-            image.done = os.time()
+            image.done = now()
             image = nil
             return {accepted=true}
         end
@@ -89,18 +107,18 @@ return function(z, serve, lookup, accept, live)
         if require("./image_effects")[row.id:sub(8)] then
             return {error="This filter needs the board underneath it. Use a live fill on a layer above the artwork."}
         end
-        if current and os.time() - current.start < 26 then return {error="A shader is rendering. Try again shortly."} end
+        if current and now() - current.start < 26 then return {error="A shader is rendering. Try again shortly."} end
         local id = string.sub(row.id, 8)
         if id == "soft-shape" then id = "soft-shape-original" end
         local uniforms = args.uniforms
         if type(uniforms) == "table" then uniforms = z.json.encode(uniforms) end
         serial += 1
-        local job = {start=os.time(), request={ticket=tostring(serial) .. "-" .. tostring(os.time()), id=id,
+        local job = {start=now(), request={ticket=tostring(serial) .. "-" .. tostring(now()), id=id,
             text=args.text, time=args.time, uniforms=uniforms, preset=args.preset, gif=args.gif==true}}
         current = job
         repeat
             z.sleep(0.1):await()
-        until job.reply or os.time()-job.start > (if job.taken then 23 else 3)
+        until job.reply or now()-job.start > (if job.taken then 23 else 3)
         if current == job then current = nil end
         if not job.reply then
             return {error=if job.taken then "Render timed out" else "Start the local renderer with node design-lab/shaders/worker.cjs"}
@@ -118,13 +136,13 @@ return function(z, serve, lookup, accept, live)
     -- the bridge. The worker cannot open a path provided by the plugin.
     local function artifact(data, zip)
         assert(#data <= 11200000, "Choose a file up to 8 MiB")
-        assert(os.time()-worker.seen < 10, NO_WORKER)
-        assert(not current or os.time()-current.start >= 26, "An export is running. Try again shortly.")
+        assert(now()-worker.seen < 10, NO_WORKER)
+        assert(not current or now()-current.start >= 26, "An export is running. Try again shortly.")
         serial += 1
-        local job = {start=os.time(),request={ticket="artifact-"..serial.."-"..os.time(),
+        local job = {start=now(),request={ticket="artifact-"..serial.."-"..now(),
             kind="artifact",data=data,zip=zip}}
         current = job
-        repeat z.sleep(0.05):await() until job.reply or os.time()-job.start >= 23
+        repeat z.sleep(0.05):await() until job.reply or now()-job.start >= 23
         if current == job then current = nil end
         assert(job.reply, "Artifact import timed out")
         assert(job.reply.artifact, job.reply.error or "Could not import this file")
@@ -143,26 +161,146 @@ return function(z, serve, lookup, accept, live)
         return v == nil or (type(v) == "number" and v == math.floor(v) and v >= lo and v <= hi)
     end
 
+    local finish             -- (automatic queue, defined below)
+
     local function fail(job, message)
-        if not job.reply then job.reply, job.done = {error=message}, os.time() end
+        if job.auto then
+            finish(job, {status="failed", error=message})
+            return
+        end
+        if not job.reply then job.reply, job.done = {error=message}, now() end
         if image == job then image = nil end
+    end
+
+    -- ── automatic requests ──────────────────────────────────────────────
+    -- design_execute's Generate queues here without waiting. Jobs take the
+    -- one image slot in turn (a direct request, already waiting there, goes
+    -- first) and each ticket keeps a terminal snapshot for repeated lookups.
+    local QUEUE_MAX = 12      -- automatic jobs queued, generating or applying at once
+    local QUEUE_WAIT = 1500   -- seconds one may wait behind the others
+    local APPLY_WAIT = 120    -- seconds onDone may take before the ticket fails
+    local AUTO_KEEP = 900     -- seconds a terminal snapshot is held
+    local FINISHED = 32       -- terminal snapshots held at most
+    local autos = {}          -- ticket -> automatic job, until it expires
+    local active = 0          -- automatic jobs not yet terminal
+    local watching = false
+
+    local function reason(e: any): string
+        if type(e) == "table" then e = e.message or e.error end
+        if type(e) ~= "string" or e == "" then return "Could not apply the image" end
+        -- (drop a "file:line: " prefix from Luau errors)
+        e = string.gsub(e, "^[^%s:]+:%d+: ", "")
+        return string.sub(e, 1, 200)
+    end
+
+    -- Makes a job terminal exactly once and lets go of its prompt and bytes.
+    function finish(job, fields): boolean
+        if job.final then return false end
+        local out = {}
+        if type(fields) == "table" then
+            for k, v in fields do
+                if type(k) == "string" and k ~= "prompt" and k ~= "ticket" and k ~= "status" then out[k] = v end
+            end
+        end
+        local s = if type(fields) == "table" then fields.status else nil
+        out.status = if s == "conflict" or s == "failed" then s else "completed"
+        out.ticket = job.ticket
+        job.final, job.done = out, now()
+        job.request, job.onDone = nil, nil
+        active -= 1
+        local i = table.find(pending, job)
+        if i then table.remove(pending, i) end
+        if image == job then image = nil end
+        return true
+    end
+
+    local function snapshot(job)
+        if job.final then return table.clone(job.final) end
+        return {ticket=job.ticket, status=if job.taken then "generating" else "queued"}
+    end
+
+    -- Called from render_next: the oldest automatic job takes a free slot.
+    function promote()
+        if image or not worker.images or #pending == 0 then return end
+        image = table.remove(pending, 1)
+    end
+
+    -- Called from render_result with the slot already freed, so the next job
+    -- starts while this one is applied. onDone runs in a task of its own: the
+    -- worker's reply never waits for a Design lock, and nothing here is held
+    -- while onDone waits for one.
+    function deliver(job, args)
+        -- (the worker still finishing the previous image refuses this one:
+        -- back to the front of the queue, a few times at most)
+        if type(args.error) == "string" and string.find(args.error, "An image is generating", 1, true)
+            and (job.retries or 0) < 5 then
+            job.retries = (job.retries or 0) + 1
+            job.taken, job.taken_at = nil, nil
+            table.insert(pending, 1, job)
+            return
+        end
+        job.reply = true
+        local bytes = if type(args.base64) == "string" and args.base64 ~= "" then args.base64 else nil
+        if not bytes then
+            finish(job, {status="failed", error=if type(args.error) == "string" and args.error ~= ""
+                then string.sub(args.error, 1, 200) else "Could not generate this image"})
+            return
+        end
+        local onDone = job.onDone
+        job.onDone, job.applying = nil, now()
+        local function run()
+            local ok, fields = pcall(onDone, bytes)
+            if job.final then return end -- (timed out meanwhile: this answer is dropped)
+            if ok then
+                finish(job, if type(fields) == "table" then fields else {})
+            else
+                finish(job, {status="failed", error=reason(fields)})
+            end
+        end
+        if type(z.task) == "function" then z.task(run) else run() end
+    end
+
+    local function sweep_auto(t: number)
+        -- (a worker generating or exporting may poll less often)
+        local gone = t - worker.seen > TAKE_WAIT and not (image and image.taken) and not (current and current.taken)
+        for _, job in table.clone(pending) do
+            if t - job.start > QUEUE_WAIT then
+                finish(job, {status="failed", error="Image generation timed out"})
+            elseif t - job.start > TAKE_WAIT and (gone or not worker.images) then
+                finish(job, {status="failed", error=if t - worker.seen <= 5 and not worker.images
+                    then "Image generation is not set up" else NO_WORKER})
+            end
+        end
+        local kept = {}
+        for ticket, job in autos do
+            if job.applying and not job.final and t - job.applying > APPLY_WAIT then
+                finish(job, {status="failed", error="Applying the image timed out"})
+            end
+            if job.final then
+                if t - job.done > AUTO_KEEP then autos[ticket] = nil else table.insert(kept, job) end
+            end
+        end
+        if #kept > FINISHED then
+            table.sort(kept, function(a, b) return a.done > b.done end)
+            for i = FINISHED + 1, #kept do autos[kept[i].ticket] = nil end
+        end
     end
 
     -- Expires the queued job when no worker takes it or its generator hangs,
     -- and drops results nobody came back for.
     local function sweep()
-        local now = os.time()
+        local t = now()
         local job = image
         if job then
-            if not job.taken and now - job.start > TAKE_WAIT then
-                fail(job, if now - worker.seen <= 5 and not worker.images then "Image generation is not set up" else NO_WORKER)
-            elseif job.taken and now - job.taken_at > RUN_WAIT then
+            if not job.taken and t - job.start > TAKE_WAIT then
+                fail(job, if t - worker.seen <= 5 and not worker.images then "Image generation is not set up" else NO_WORKER)
+            elseif job.taken and t - job.taken_at > RUN_WAIT then
                 fail(job, "Image generation timed out")
             end
         end
         local parked = {}
         for ticket, j in jobs do
-            if j.collected or (j.reply and now - j.done > KEEP) then
+            if j.collected or (j.reply and t - j.done > KEEP) then
                 jobs[ticket] = nil
             elseif j.reply then
                 table.insert(parked, j)
@@ -170,40 +308,111 @@ return function(z, serve, lookup, accept, live)
         end
         table.sort(parked, function(a, b) return a.done > b.done end)
         for i = PARKED + 1, #parked do jobs[parked[i].request.ticket] = nil end
+        sweep_auto(t)
+    end
+
+    -- While automatic jobs are open, timeouts fire without anyone asking.
+    local function watch()
+        if watching or type(z.task) ~= "function" then return end
+        watching = true
+        z.task(function()
+            while active > 0 do
+                z.sleep(1):await()
+                pcall(sweep)
+            end
+            watching = false
+        end)
+    end
+
+    local function check(args): string?
+        local prompt = args.prompt
+        if type(prompt) ~= "string" or not string.find(prompt, "%S") then return "Describe the image to generate" end
+        local length = utf8.len(prompt)
+        if not length then return "Prompt must be text" end
+        if length > 1000 then return "Prompt is longer than 1000 characters" end
+        if not whole(args.width, 256, 2048) or not whole(args.height, 256, 2048) then
+            return "Width and height must be whole numbers from 256 to 2048"
+        end
+        if not whole(args.seed, 0, 4294967295) then return "Seed must be a whole number from 0 to 4294967295" end
+        if args.did ~= nil and type(args.did) ~= "string" then return "Expected a design id" end
+        return nil
+    end
+
+    local function new_ticket(): string
+        serial += 1
+        return string.format("img-%d-%06x%06x", serial, math.random(0, 0xffffff), math.random(0, 0xffffff))
     end
 
     local function start(args)
         if type(args) ~= "table" then args = {} end
-        local prompt = args.prompt
-        if type(prompt) ~= "string" or not string.find(prompt, "%S") then return nil, "Describe the image to generate" end
-        local length = utf8.len(prompt)
-        if not length then return nil, "Prompt must be text" end
-        if length > 1000 then return nil, "Prompt is longer than 1000 characters" end
-        if not whole(args.width, 256, 2048) or not whole(args.height, 256, 2048) then
-            return nil, "Width and height must be whole numbers from 256 to 2048"
-        end
-        if not whole(args.seed, 0, 4294967295) then return nil, "Seed must be a whole number from 0 to 4294967295" end
-        if args.did ~= nil and type(args.did) ~= "string" then return nil, "Expected a design id" end
+        local err = check(args)
+        if err then return nil, err end
         sweep()
         if image then return nil, "An image is generating. Try again shortly." end
-        if os.time() - worker.seen > 30 then return nil, NO_WORKER end
+        if now() - worker.seen > 30 then return nil, NO_WORKER end
         if not worker.images then return nil, "Image generation is not set up" end
-        serial += 1
-        local ticket = string.format("img-%d-%06x%06x", serial, math.random(0, 0xffffff), math.random(0, 0xffffff))
-        local job = {start=os.time(), did=args.did, request={ticket=ticket, kind="image", prompt=prompt,
+        local ticket = new_ticket()
+        local job = {start=now(), did=args.did, request={ticket=ticket, kind="image", prompt=args.prompt,
             width=args.width, height=args.height, seed=args.seed}}
         image, jobs[ticket] = job, job
         return job
     end
 
+    local controller = {}
+
+    -- {ticket, status="queued"} or {error}. Never waits, so a caller may hold
+    -- its Design lock. onDone(base64) -> fields runs once, after the image
+    -- arrives; fields.status may be "conflict" or "failed" (else "completed").
+    function controller.enqueue(args, onDone)
+        if type(args) ~= "table" then args = {} end
+        if type(onDone) ~= "function" then return {error="Expected a callback"} end
+        local err = check(args)
+        if err then return {error=err} end
+        sweep()
+        if now() - worker.seen > 30 then return {error=NO_WORKER} end
+        if not worker.images then return {error="Image generation is not set up"} end
+        if active >= QUEUE_MAX then return {error="Too many images are queued. Try again shortly."} end
+        local ticket = new_ticket()
+        local job = {auto=true, ticket=ticket, start=now(), onDone=onDone, request={ticket=ticket,
+            kind="image", prompt=args.prompt, width=args.width, height=args.height, seed=args.seed}}
+        autos[ticket] = job
+        table.insert(pending, job)
+        active += 1
+        watch()
+        return {ticket=ticket, status="queued"}
+    end
+
+    -- {ticket, status, ...} at once: queued or generating, then the terminal
+    -- snapshot, as often as asked until it expires.
+    function controller.status(ticket)
+        sweep()
+        local job = if type(ticket) == "string" then autos[ticket] else nil
+        if not job then return {error="Unknown or expired ticket"} end
+        return snapshot(job)
+    end
+
+    function controller.state()
+        sweep()
+        local seen = now() - worker.seen <= 30
+        local applying = false
+        for _, job in autos do
+            if job.applying and not job.final then
+                applying = true
+                break
+            end
+        end
+        return {worker=seen, localImage=seen and worker.images, busy=image ~= nil or applying,
+            queued=#pending > 0, count=active}
+    end
+
     -- Waits up to `limit` seconds. Returns the final reply (made into an
     -- image, once) or nil while the job is still queued or generating.
     local function settle(job, limit: number)
-        local until_ = os.time() + limit
+        local until_ = now() + limit
         while not job.reply do
             sweep()
             if job.reply then break end
-            if os.time() >= until_ then return nil end
+            if now() >= until_ then return nil end
             z.sleep(0.1):await()
         end
         if job.collected then return {error="Unknown or expired ticket"} end
@@ -222,6 +431,15 @@ return function(z, serve, lookup, accept, live)
         if type(args) ~= "table" then args = {} end
         if args.ticket ~= nil then
             sweep()
+            local auto = if type(args.ticket) == "string" then autos[args.ticket] else nil
+            if auto then
+                local until_ = now() + POLL_WAIT
+                while not auto.final and now() < until_ do
+                    z.sleep(0.1):await()
+                    sweep()
+                end
+                return snapshot(auto)
+            end
             local job = if type(args.ticket) == "string" then jobs[args.ticket] else nil
             if not job or job.ui or job.collected then return {error="Unknown or expired ticket"} end
             local done = settle(job, POLL_WAIT)
@@ -247,5 +465,5 @@ return function(z, serve, lookup, accept, live)
         jobs[job.request.ticket] = nil
         return {error="Image generation timed out"}
     end, true)
-    return artifact
+    return artifact, controller
 end

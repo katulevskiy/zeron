@@ -67,13 +67,20 @@ def pack(root, source, renders):
                 (files / f"{key}.luau").write_text("return " + " .. ".join(calls) + "\n")
         return blobs[digest]
 
+    adapted = {}
+
     def add(kind, key, path, *, title=None, preview=None, examples=None, count=0):
         ident = f"{kind}/{key}"
         if ident in seen:
             raise ValueError(ident)
         seen.add(ident)
+        rel = path.relative_to(source).as_posix()
+        text = path.read_text()
+        if kind == "guide":
+            from generation_guides import adapt
+            text = adapted[rel] = adapt(ident, text, rel)
         row = dict(id=ident, kind=kind, title=title or key.replace("-", " ").title(),
-                   body=blob(path.read_text()), path=path.relative_to(source).as_posix())
+                   body=blob(text), path=rel)
         if examples is not None:
             row.update(example=blob(examples), count=count)
         if preview:
@@ -170,7 +177,7 @@ def pack(root, source, renders):
     (root / "engine/presets.luau").write_text("return {\n" + "".join(
         f'[{json.dumps(k)}]={json.dumps(v)},\n' for k,v in sorted(preset_modules.items())) + "}\n")
     print(len(preset_modules), "preset images")
-    search_index.write(root, catalog, source)
+    search_index.write(root, catalog, source, adapted=adapted)
     icons = HERE.parent / "assets/icons"
     (root / "engine/local_icons.luau").write_text("return {\n" + "".join(
         f'["{p.stem}"] = {literal(p.read_text())},\n' for p in sorted(icons.glob("*.svg"))) + "}\n")

@@ -131,20 +131,34 @@ return function(ctx, panel)
         local prompt = ui.use_state("")
         local ratio = ui.use_state("square")
         local sizes = {square={1024,1024}, landscape={1344,768}, portrait={768,1344}}
+        local localStatus = ui.use_state("checking")
+        local alive = true
+        ui.on_cleanup(function() alive = false end)
+        local function check()
+            localStatus:set("checking")
+            ctx.service:call("generation_status", {}):after(function(info)
+                if alive then
+                    localStatus:set(if info.localImage then (if info.busy then "busy" else "ready")
+                        elseif info.worker then "unconfigured" else "offline")
+                end
+            end, function() if alive then localStatus:set("offline") end end)
+        end
+        check()
         local function submit()
-            if busy:peek() or not string.find(prompt:peek(), "%S") then return end
+            if busy:peek() then return end
+            if not string.find(prompt:peek(), "%S") then ctx.zeron.toast("Describe the image first") return end
             local size = sizes[ratio:peek()]
             busy:set(true)
             ctx.service:call("generate_image",{prompt=prompt:peek(),width=size[1],height=size[2]},
                 {timeout=120}):after(function(result)
                 busy:set(false)
-                if result.error then ctx.zeron.toast(result.error) else ctx.open(result.did,result.name,panel) end
+                if result.error then ctx.zeron.toast(result.error) if alive then check() end else ctx.open(result.did,result.name,panel) end
             end, function(why) busy:set(false) ctx.zeron.toast(tostring(why)) end)
         end
         local function draft(kind)
             local size = sizes[ratio:peek()]
             local how = if kind == "SVG" then "Create original SVG markup and import it with design_svg as editable layers."
-                else "Use my enabled GPT Image tool for this prompt only. Create a Design Lab canvas, attach the result with zeron plugin design-image and apply its fill. If unavailable, ask before using another provider."
+                else "Use GPT Image in this chat for this prompt only. If available, create a frame with design_execute and apply the result with design_media using did, target, expectedVersion and base64. If unavailable, ask before using another provider."
             ctx.zeron.compose(how .. " Target " .. size[1] .. " × " .. size[2] .. ". " .. prompt:peek())
         end
         return ui.column {w_full=true, gap="$space.4",
@@ -152,10 +166,17 @@ return function(ctx, panel)
             Field {value=prompt,name="Prompt",placeholder="Describe the subject, light and composition",w_full=true},
             Tabs {value=ratio,size="sm",label="Aspect ratio",options={
                 {value="square",label="Square"}, {value="landscape",label="Landscape"}, {value="portrait",label="Portrait"}}},
-            ui.row {w_full=true,gap="$space.2",items="center",
-                button("Run local model",submit,true),
-                ui.text {function() return if busy:get() then "Generating…" else "Uses the configured local model" end,color="$text.tertiary"},
-            },
+            ui.presence(function() return localStatus:get() end, function(state)
+                if state == "checking" then return ui.text {"Checking local model…", color="$text.tertiary"} end
+                local ready = state == "ready"
+                local message = if state == "offline" then "Image worker offline"
+                    elseif state == "unconfigured" then "No local image model configured"
+                    elseif state == "busy" then "Local model busy" else "Local model available"
+                return ui.row {w_full=true,gap="$space.2",items="center",
+                    button(if ready then "Run local model" else "Check again", if ready then submit else check, ready),
+                    ui.text {function() return if busy:get() then "Generating…" else message end,color="$text.tertiary"},
+                }
+            end, {w_full=true}),
             ui.row {w_full=true,gap="$space.2",
                 button("Draft GPT Image request",function() draft("image") end),
                 button("Draft SVG request",function() draft("SVG") end),

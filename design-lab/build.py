@@ -69,7 +69,7 @@ end
 ''')])
     patch(root, "service", [
         ('local M = {}', 'local M = {}\nlocal Library = require("./engine/library")'),
-        ('serve("import", function(args)', '''Library.install(zeron, serve, emit, held)
+        ('serve("import", function(args)', '''Library.install(zeron, serve, emit, held, exclusive, tell_changed)
 serve("import", function(args)'''),
         ("local img = Images.put(args.base64)", "local img = Images.put(args.base64)\n    if args.localMedia then args.url = \"media:\" .. img.key end"),
         ('local doc, warnings = Files.read(zeron, args.text)', '''local imported = Library.import(args)
@@ -77,6 +77,18 @@ serve("import", function(args)'''),
     local doc, warnings = Files.read(zeron, args.text)'''),
         ('return { text = Files.write(d.doc), name = d.name }', '''return Library.export(d, args.format) or { text = Files.write(d.doc), name = d.name }'''),
         ('return Guide.topic(args.topic, call and call.chat)', '''return Library.topic(args.topic) or Guide.topic(args.topic, call and call.chat)'''),
+        ('return Guide.first(chat, { open = open, recent = recent })',
+         '''local state = { open = open, recent = recent, generation = Library.generation.state(chat) }
+        if type(_args) == "table" and type(_args.did) == "string" then
+            if Designs.exists(_args.did) then
+                local d = held(_args.did)
+                local sel = Designs.kv_get("sel:" .. d.did) or {}
+                state.design = {did=d.did, name=d.name, version=d.version, selection=sel.ids or {}}
+            else
+                state.error = "Design not found"
+            end
+        end
+        return Guide.first(chat, state)'''),
         ('before = d.version\n', '''before = d.version
         if args.expectedVersion ~= nil and args.expectedVersion ~= before then
             return {error="Design changed. Read state and rebase this edit.", version=before, did=d.did}
@@ -84,7 +96,7 @@ serve("import", function(args)'''),
 '''),
         ('if ok and draft and type(result) == "table" and not result.error and draft.comment_ops',
          '''if ok and draft and type(result) == "table" and not result.error and draft.generation then
-            result.generationRequests = draft.generation
+            result.generationRequests = Library.generation.submit(d, draft, chat)
         end
         if ok and draft and type(result) == "table" and not result.error and draft.comment_ops''')])
     f = root / "service.luau"
@@ -94,9 +106,10 @@ serve("import", function(args)'''),
     env.Material = api("Material", require("./library").material)
     env.Generate = api("Generate", function(id, prompt, kind)
         assert(type(id) == "string" and draft:find(id), "Generate needs an existing layer")
-        assert(type(prompt) == "string" and #prompt <= 4000, "Expected a prompt")
+        assert(type(prompt) == "string" and #prompt <= 4000 and prompt:find("%S"), "Expected a nonempty prompt")
         assert(not kind or kind == "image" or kind == "svg", "Expected image or svg")
         draft.generation = draft.generation or {}
+        assert(#draft.generation < 16, "Use at most 16 Generate calls per snippet")
         table.insert(draft.generation, {layer=id, prompt=prompt, kind=kind or "image"})
     end)''')])
     patch(root, "engine/guide_text", [
@@ -178,6 +191,11 @@ def manifest(root):
     for tool in m["tools"]:
         if tool["name"] == "design_execute":
             tool["input"]["properties"]["expectedVersion"] = {"type": "integer"}
+            tool["description"] += ' Use Generate(layer, prompt, "image") for art or "svg" for editable vectors. Check generationRequests for status and follow-up tools.'
+            tool["input"]["properties"]["snippet"]["description"] += " Also supports Generate(layer, prompt, kind) and Material(id)."
+        if tool["name"] == "design_state":
+            tool["input"]["properties"]["did"] = {"type": "string"}
+            tool["description"] += " Pass did to get design.version for that board. Check generation for localImage availability, queue activity, SVG and media support and your recent job statuses."
         if tool["name"] == "design_guide":
             tool["description"] += " For local references use pen-dev or an ID from design_library."
     for name, desc, fields, required in [
@@ -187,14 +205,14 @@ def manifest(root):
               examples="boolean", index="integer", offset="integer", limit="integer"), []),
         ("design_timeline", "Read animation tracks by did. To replace, pass expected=revision and data as timeline JSON (see design_guide).",
          dict(did="string", data="string", expected="string"), ["did"]),
-        ("design_svg", "Import SVG markup into a new design with editable vector layers.",
-         dict(svg="string", name="string"), ["svg"]),
-        ("design_generate", "Generate a local image with a configured offline model. Poll the returned ticket with this tool. Supply did for a fill or omit to create a design.",
+        ("design_svg", "Insert editable SVG markup inside an existing frame using did, target and expectedVersion. Omit all three to create a design.",
+         dict(svg="string", name="string", did="string", target="string", expectedVersion="integer"), ["svg"]),
+        ("design_generate", "Poll a Generate ticket for automatic placement status. Or submit prompt to a configured local model, then poll ticket to retrieve a fill (with did) or a new design (without did).",
          dict(did="string", prompt="string", ticket="string", width="integer", height="integer", seed="integer"), []),
         ("design_render", "Get a looping live shader by default. Keep the entire fill including pen. Place one live filter above editable artwork. Avoid stacking a baked copy beneath it, which doubles text. Only use still=true for PNG or gif=true for a short GIF. Supply did to obtain an image fill, or omit to create a design. Requires the optional local worker.",
          dict(did="string", id="string", text="string", time="number", preset="string", uniforms="string", gif="boolean", still="boolean"), ["id"]),
-        ("design_media", "Attach base64 PNG, JPEG, GIF or WebP locally. Use zeron plugin design-image DID FILE for files. Returns a fill.",
-         dict(did="string", base64="string"), ["did", "base64"])]:
+        ("design_media", "Supply did and PNG, JPEG, GIF or WebP base64 to obtain a local image fill. Add target and expectedVersion to apply it to a layer now.",
+         dict(did="string", base64="string", target="string", expectedVersion="integer"), ["did", "base64"])]:
         props = {k: {"type": v} for k, v in fields.items()}
         m["tools"].append(dict(name=name, description=desc, input=dict(type="object", properties=props, required=required)))
     file.write_text(json.dumps(m, indent=2) + "\n")
@@ -228,6 +246,8 @@ def main():
         integrate(root)
         manifest(root)
         pack(root, args.assets, args.renders)
+        import generation_guides
+        generation_guides.integrate(root, patch)
         shaders = json.loads((args.renders / "index.json").read_text())["shaders"]
         import gpu_build
         gpu_build.build(root,args.assets,shaders)

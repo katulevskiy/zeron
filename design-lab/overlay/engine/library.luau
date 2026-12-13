@@ -108,7 +108,7 @@ local function artwork(row, fill)
         x=0,y=0,width=960,height=540,fill=fill}}}
 end
 
-function M.install(z, serve, emit, held)
+function M.install(z, serve, emit, held, exclusive, tell_changed)
     local Review = require("./review").bind(z, Designs, Images, require("./comments"), Files)
     local function create(name, doc, warnings)
         assert(doc, "Conversion failed")
@@ -220,7 +220,8 @@ function M.install(z, serve, emit, held)
         end
         error("Expected list, read, preview or create")
     end
-    artifact = require("./render")(z, serve, entry, function(row, args, bytes)
+    local controller
+    artifact, controller = require("./render")(z, serve, entry, function(row, args, bytes)
         local d = if args.did then held(args.did) else nil
         local img = Images.put(bytes)
         local url = "media:" .. img.key
@@ -247,16 +248,14 @@ function M.install(z, serve, emit, held)
     serve("library", library)
     z.tool({name="design_library", run=library})
     z.tool({name="design_timeline", run=require("./animation")(z, Designs, Images, require("../tab/timeline"), emit)})
-    z.tool({name="design_svg", run=function(args)
+    M.generation = require("./generation")(z, controller, exclusive, tell_changed)
+    serve("generation_status", function() return controller.state() end, true)
+    z.tool({name="design_svg", run=function(args, call)
         assert(type(args.svg) == "string", "Supply SVG markup")
+        if args.did ~= nil or args.target ~= nil or args.expectedVersion ~= nil then
+            return M.generation.targeted(args, call, true)
+        end
         return M.import({format="svg", text=args.svg, name=args.name})
-    end})
-    z.tool({name="design_media", run=function(args)
-        local d = held(args.did)
-        local img = Images.put(args.base64)
-        local url = "media:" .. img.key
-        Images.link(d.did, url, img.key)
-        return {fill={type="image", url=url, mode="cover"}, width=img.w, height=img.h}
     end})
 end
 return M

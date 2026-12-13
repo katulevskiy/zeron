@@ -102,7 +102,7 @@ def _key(term):
 _LUAU_KEYWORDS = set("and break do else elseif end false for function if in local nil not or repeat return then true until while continue export type typeof".split())
 
 
-def _sources(catalog, source):
+def _sources(catalog, source, adapted=None):
     paths = []
     seen = set()
     root = source.resolve()
@@ -120,8 +120,11 @@ def _sources(catalog, source):
             continue
         if path.is_symlink():
             continue
-        with path.open("rb") as f:
-            data = f.read(MAX_SOURCE_BYTES)
+        if adapted and rel in adapted:
+            data = adapted[rel].encode("utf-8")[:MAX_SOURCE_BYTES]
+        else:
+            with path.open("rb") as f:
+                data = f.read(MAX_SOURCE_BYTES)
         paths.append((rel, data.decode("utf-8", "replace")))
     return paths
 
@@ -173,9 +176,9 @@ def _render(paths, quant, raw, doc_terms, term_postings):
     return "\n".join(lines)
 
 
-def build(catalog, source, budget=BUDGET):
+def build(catalog, source, budget=BUDGET, *, adapted=None):
     """Return the module text for a catalog; shrinks per-document terms to fit budget."""
-    paths = _sources(catalog, Path(source))
+    paths = _sources(catalog, Path(source), adapted)
     docs = [_weighted(text) for _, text in paths]
     quant, raw = _score(docs)
     doc_terms, term_postings = DOC_TERMS, TERM_POSTINGS
@@ -189,11 +192,11 @@ def build(catalog, source, budget=BUDGET):
         term_postings = max(16, term_postings * 7 // 8)
 
 
-def write(root, catalog, source):
+def write(root, catalog, source, *, adapted=None):
     """Write root/engine/reference_index.luau for the built plugin at root."""
     out = Path(root) / "engine" / "reference_index.luau"
     out.parent.mkdir(parents=True, exist_ok=True)
-    text = build(catalog, source)
+    text = build(catalog, source, adapted=adapted)
     out.write_text(text, encoding="utf-8")
     return out
 

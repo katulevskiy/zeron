@@ -1128,3 +1128,248 @@ fn design_lab_pen_picker_reads_only_project_companions() {
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].0, "images/local.png");
 }
+
+/// The worker is a fixture. The scheduler, transaction/undo path, VM and
+/// per-chat discovery are the same ones used with a local image provider.
+#[tokio::test]
+#[ignore = "requires DESIGN_LAB_PLUGIN"]
+async fn design_lab_targeted_assets() {
+    let lab = lab(true).await;
+    let initial = lab.tool_ok("design_state", json!({}), Some(CHAT)).await;
+    let caps = &initial["generation"];
+    assert_eq!(caps["localImage"], false);
+    assert_eq!(caps["svg"], true);
+    assert_eq!(caps["media"], true);
+    let guide = initial["guide"].as_str().unwrap();
+    assert!(!guide.contains("can't generate images"));
+    assert!(guide.contains("design_svg") && guide.contains("design_media"));
+    let made = lab
+        .execute_ok(
+            json!({"name":"Cover", "snippet":r##"
+        G.hero = Insert({type="frame",width=512,height=384,fill="#123456"})
+        G.mark = Insert({type="frame",width=128,height=128,x=540})
+        Generate(G.hero,"hero photograph","image")
+        Generate(G.mark,"Editable mark","svg")
+        return G.hero"##}),
+            Some(CHAT),
+        )
+        .await;
+    let did = made["design"]["did"].as_str().unwrap();
+    let first = &made["generationRequests"][0];
+    let second = &made["generationRequests"][1];
+    let hero = made["returned"].as_str().unwrap();
+    assert_eq!(first["layer"], hero);
+    assert_eq!(first["status"], "needs_agent");
+    assert_eq!(second["tool"], "design_svg");
+    assert_eq!(second["status"], "needs_agent");
+    let before = lab.version_of(did).await;
+    let svg = r##"<svg viewBox="0 0 48 48"><path d="M1 1 L46 1 L24 47 Z" fill="#336699"/></svg>"##;
+    let target = &second["layer"];
+    let inserted = lab
+        .tool_ok(
+            "design_svg",
+            json!({"did":did,"target":target,"svg":svg,"expectedVersion":before}),
+            Some(CHAT),
+        )
+        .await;
+    assert_eq!(inserted["did"], did, "{inserted}");
+    assert_eq!(inserted["version"], before + 1);
+    let export = lab.service_ok("export", json!({"did":did})).await;
+    let doc: Value = serde_json::from_str(export["text"].as_str().unwrap()).unwrap();
+    let mark = doc["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == *target)
+        .unwrap();
+    assert!(mark["children"].to_string().contains("336699"));
+    assert_eq!(doc["children"].as_array().unwrap().len(), 2);
+    let rejected = lab
+        .tool_ok(
+            "design_svg",
+            json!({"did":did,"target":target,"svg":svg,"expectedVersion":before}),
+            Some(CHAT),
+        )
+        .await;
+    assert!(rejected["error"].is_string());
+    lab.service_ok("undo", json!({"did":did})).await;
+    assert!(
+        !lab.service_ok("export", json!({"did":did})).await["text"]
+            .as_str()
+            .unwrap()
+            .contains("336699")
+    );
+
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+    let version = lab.version_of(did).await;
+    let stale = lab
+        .tool_ok(
+            "design_media",
+            json!({"did":did,"target":hero,"base64":png,"expectedVersion":before}),
+            Some(CHAT),
+        )
+        .await;
+    assert!(stale["error"].is_string());
+    let applied = lab
+        .tool_ok(
+            "design_media",
+            json!({"did":did,"target":hero,"base64":png,"expectedVersion":version}),
+            Some(CHAT),
+        )
+        .await;
+    assert_eq!(applied["version"], version + 1, "{applied}");
+    assert!(
+        applied["fill"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("media:")
+    );
+    lab.service_ok("undo", json!({"did":did})).await;
+    assert!(same_color(&lab.fill_of(did, hero).await, "#123456"));
+
+    let offer = json!({"images":true});
+    lab.service_ok("render_next", offer.clone()).await;
+    let state = lab.tool_ok("design_state", json!({}), Some(CHAT)).await;
+    assert_eq!(state["generation"]["localImage"], true);
+    let direct = lab
+        .tool_ok("design_state", json!({"did":did}), Some(CHAT))
+        .await;
+    assert_eq!(direct["design"]["version"], lab.version_of(did).await);
+    assert_eq!(direct["design"]["did"], did);
+    assert!(state.get("guide").is_none());
+    lab.execute_err(
+        json!({"did":did,"snippet":r#"Generate(G.hero,"discard me") error("abort")"#}),
+        Some(CHAT),
+    )
+    .await;
+    assert_eq!(
+        lab.service_ok("render_next", offer.clone()).await["idle"],
+        true
+    );
+    let queued = lab.execute_ok(json!({"did":did,"snippet":r#"Generate(G.hero,"coast at sunset") Generate(G.mark,"small icon")"#}),Some(CHAT)).await;
+    let jobs = &queued["generationRequests"];
+    assert_eq!(jobs[0]["status"], "queued", "{jobs}");
+    assert_eq!(jobs[1]["status"], "queued", "{jobs}");
+    let poll = lab.service_ok("render_next", offer.clone()).await;
+    assert_eq!(poll["ticket"], jobs[0]["ticket"]);
+    assert_eq!(poll["width"], 512);
+    assert_eq!(poll["height"], 384);
+    let other = lab
+        .tool_ok("design_state", json!({}), Some(OTHER_CHAT))
+        .await;
+    assert!(
+        !other["generation"]
+            .to_string()
+            .contains(poll["ticket"].as_str().unwrap())
+    );
+    let state = lab.tool_ok("design_state", json!({}), Some(CHAT)).await;
+    assert!(!state["generation"].to_string().contains("coast at sunset"));
+    assert!(
+        state["generation"]["recent"]
+            .to_string()
+            .contains("generating")
+    );
+
+    // Keep working on the other frame. Its delayed job must respect the new fill.
+    lab.service_ok(
+        "edit",
+        json!({"did":did,"ops":[{"op":"update","id":target,"props":{"fill":"#fedcba"}}]}),
+    )
+    .await;
+    let v = lab.version_of(did).await;
+    lab.service_ok(
+        "render_result",
+        json!({"ticket":poll["ticket"],"base64":png}),
+    )
+    .await;
+    // The result callback runs as a service task, independently of the tool.
+    for _ in 0..100 {
+        if lab.version_of(did).await > v {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        lab.version_of(did).await,
+        v + 1,
+        "must apply before polling"
+    );
+    let done = lab
+        .tool_ok(
+            "design_generate",
+            json!({"ticket":poll["ticket"]}),
+            Some(CHAT),
+        )
+        .await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(done["fill"], applied["fill"]);
+    let exported = lab.service_ok("export", json!({"did":did})).await;
+    assert!(
+        exported["text"]
+            .as_str()
+            .unwrap()
+            .contains(done["fill"]["url"].as_str().unwrap())
+    );
+    let later = lab.service_ok("render_next", offer).await;
+    assert_eq!(later["ticket"], jobs[1]["ticket"]);
+    lab.service_ok(
+        "render_result",
+        json!({"ticket":later["ticket"],"base64":png}),
+    )
+    .await;
+    let conflict = lab
+        .tool_ok(
+            "design_generate",
+            json!({"ticket":later["ticket"]}),
+            Some(CHAT),
+        )
+        .await;
+    assert_eq!(conflict["status"], "conflict", "{conflict}");
+    assert_eq!(conflict["fill"], applied["fill"]);
+    assert!(same_color(
+        &lab.fill_of(did, target.as_str().unwrap()).await,
+        "#fedcba"
+    ));
+    assert_eq!(lab.version_of(did).await, v + 1);
+    lab.service_ok("undo", json!({"did":did})).await;
+    assert!(same_color(&lab.fill_of(did, hero).await, "#123456"));
+    // Superseded requests must never win, even if the old one arrives first.
+    let pair = lab
+        .execute_ok(
+            json!({"did":did,"snippet":r#"Generate(G.hero,"old") Generate(G.hero,"new")"#}),
+            Some(CHAT),
+        )
+        .await;
+    let old = lab.service_ok("render_next", json!({"images":true})).await;
+    assert_eq!(old["ticket"], pair["generationRequests"][0]["ticket"]);
+    lab.service_ok(
+        "render_result",
+        json!({"ticket":old["ticket"],"base64":png}),
+    )
+    .await;
+    let reply = lab
+        .tool_ok(
+            "design_generate",
+            json!({"ticket":old["ticket"]}),
+            Some(CHAT),
+        )
+        .await;
+    assert_eq!(reply["status"], "conflict");
+    let newest = lab.service_ok("render_next", json!({"images":true})).await;
+    assert_eq!(newest["ticket"], pair["generationRequests"][1]["ticket"]);
+    lab.service_ok(
+        "render_result",
+        json!({"ticket":newest["ticket"],"error":"Fixture unavailable"}),
+    )
+    .await;
+    let reply = lab
+        .tool_ok(
+            "design_generate",
+            json!({"ticket":newest["ticket"]}),
+            Some(CHAT),
+        )
+        .await;
+    assert_eq!(reply["status"], "failed");
+    assert!(same_color(&lab.fill_of(did, hero).await, "#123456"));
+    lab.assert_source_untouched();
+}

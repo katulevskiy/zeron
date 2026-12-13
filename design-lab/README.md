@@ -83,10 +83,27 @@ First add a local project folder in **New chat** so the agent has a working dire
 
 The tools include `design_execute` for transactional Luau edits, `design_svg` for original vector markup, `design_render` for looping shader fills (keep the entire fill, including `pen`, or explicitly request `still=true` or `gif=true` for export), and `design_media` for image bytes. Pass `expectedVersion` on edits to catch changes from other people or agents. Re-read the document if it changes. The service serializes writes. Separate chats can edit a shared document. This experiment does not provide a new multi-user sync server, remote cursors or simultaneous offline editing of the same file.
 
-**Generate** keeps two paths separate.
+**Choosing and placing assets**
+
+Call `design_state` with the board's `did`. Read `design.version` for the next edit, `generation.localImage` for local model availability and `generation.recent` for this chat's queued and completed work. The latter is an in-memory list without prompts. The agent checks its own chat for provider tools, including GPT Image.
+
+Use images for subjects and artwork, editable SVG for custom marks, native layers for controls and diagrams, and shaders for materials. Queue related images as soon as their dimensions are known. For example, a `design_execute` snippet can create two target frames.
+
+```luau
+local hero = Insert({type="frame", width=1344, height=768})
+local badge = Insert({type="frame", x=1408, width=128, height=128})
+Generate(hero, "Editorial photograph of a pale mug on dark walnut in morning sunlight", "image")
+Generate(badge, "Two curved steam lines over a mug, single-weight strokes", "svg")
+```
+
+Read each entry in `generationRequests`. A queued image runs locally and applies as an undoable fill when ready. Poll `design_generate` with its ticket to check completion. If the layer was removed, replaced, locked or repainted, inspect the conflict before using any returned fill. Unrelated layer edits can continue. A failed snippet schedules nothing. Jobs are held in memory for the current service session.
+
+For `needs_agent`, the agent supplies the artwork. Call `design_svg` with `svg`, `did`, `target` (the frame ID) and `expectedVersion` to fit editable paths into a frame. With only SVG markup and an optional name it creates a new design. For a raster image use `design_media` with `base64`, `did`, `target` and `expectedVersion`. Omitting the target and version returns an attached fill for manual use. Read the latest version before each write, including after automatic fills.
+
+**Designs → Library → Generate** shows local availability and offers chat drafts.
 
 - **Run local model** uses an opt-in executable. Set `DESIGN_LAB_IMAGE_BIN` to an absolute, trusted wrapper path before starting the lab. It takes a JSON request with prompt, width, height and optional seed on standard input, and writes raw PNG to standard output. The optional [Diffusers wrapper](shaders/diffusers-local.py) needs local weights at `DESIGN_LAB_DIFFUSERS_MODEL` and its Python dependencies. There is no automatic model download. Agents can start `design_generate` and poll it with the returned ticket. The local worker also handles shaders with no image model installed.
-- **Draft GPT Image request** and **Draft SVG request** open New Chat and append a message to its draft for review. GPT Image runs at the provider and requires the chosen agent to have that tool. The plugin does not access subscription credentials. Sending a chat to an external model uses that model's normal connection. For a local file an agent in the lab can run `zeron plugin design-image DID FILE` and apply the returned fill. The command only reads the named file and sends its bytes over the current Zeron IPC connection.
+- **Draft GPT Image request** and **Draft SVG request** open New Chat and append a message to its draft for review. GPT Image runs at the provider and requires the chosen agent to have that tool. The plugin does not access subscription credentials. Sending a chat to an external model uses that model's normal connection. For local files the bundled Lab CLI supports `zeron plugin design-image DID FILE` and returns a fill. Other Zeron installations may lack this command. Check `--help` and use the Lab profile. The command only reads the named file and sends its bytes over the current Zeron IPC connection.
 
 ## Rebuild
 
