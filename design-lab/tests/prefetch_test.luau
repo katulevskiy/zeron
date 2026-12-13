@@ -21,7 +21,7 @@ end
 local detach
 local function setup(nodes)
     if detach then detach() end
-    local ctx = {tasks={},calls={},fetches={}}
+    local ctx = {tasks={},later={},calls={},fetches={}}
     ctx.roots = state({{id="R",nodes=nodes}})
     ctx.view = state({x=0,y=0,zoom=1})
     detach = stream.watch(ctx.roots,ctx.view,state({w=500,h=300}))
@@ -34,7 +34,8 @@ local function setup(nodes)
         end
     end
     local ui={
-        after=function(_,f) table.insert(ctx.tasks,f) end,
+        -- Long timers (a held guess's release) wait for ctx.wait().
+        after=function(ms,f) table.insert(if ms>=200 then ctx.later else ctx.tasks,f) end,
         decode_image=function(s)
             return {after=function(_,ok) ok("bitmap:"..s) end}
         end,
@@ -55,6 +56,12 @@ local function setup(nodes)
         now=t
         ctx.view.set({x=x,y=y or 0,zoom=zoom or 1})
         stream.moved()
+        ctx.flush()
+    end
+    function ctx.wait()
+        local list=ctx.later
+        ctx.later={}
+        for _,f in list do f() end
         ctx.flush()
     end
     function ctx.running()
@@ -174,6 +181,48 @@ test("without a clock nothing is predicted", function()
     c.move(0,-100)
     assert(#c.calls==1)
     stream.clock=function() return now end
+end)
+
+test("a decoded guess waits for the camera, an ask does not", function()
+    local c=setup({pic("vis",0),pic("e1",700),pic("e2",850)})
+    c.finish("vis")
+    c.move(0.05,-50)
+    c.move(0.10,-100)
+    assert(c.fetches.e1)
+    c.finish("e1")
+    assert(c.draw.images.e1==nil,"a guess was shown mid-gesture")
+    -- Not fetched twice while it waits.
+    c.move(0.11,-101)
+    assert(#c.calls==3)
+    -- An ask (a thumbnail or export) is shown even while the camera moves.
+    c.want("thumb")
+    c.flush()
+    c.finish("thumb")
+    assert(c.draw.images.thumb=="bitmap:ok")
+    -- The camera reaches it: it is on screen now and shown at once.
+    c.move(0.12,-260)
+    assert(c.draw.images.e1=="bitmap:ok","a guess that came on screen still waited")
+    c.finish("e2")
+    assert(c.draw.images.e2==nil)
+    -- The camera stops: the release timer shows what was held.
+    now=2
+    c.wait()
+    assert(c.draw.images.e2=="bitmap:ok","a held guess was never shown")
+end)
+
+test("asks never jump ahead of visible pictures", function()
+    local c=setup({pic("v1",0),pic("v2",120),pic("v3",240),pic("v4",360)})
+    c.want("t1")
+    c.want("t2")
+    c.flush()
+    for _,k in {"v2","v3"} do assert(c.fetches[k],k) end
+    assert(not c.fetches.t1 and not c.fetches.t2)
+    for _,k in {"v1","v2","v3"} do c.finish(k) end
+    assert(c.fetches.v4 and c.fetches.t1 and not c.fetches.t2,"calls: "..table.concat(c.calls,","))
+    c.finish("v4")
+    assert(c.fetches.t2)
+    c.finish("t1")
+    c.finish("t2")
 end)
 
 if detach then detach() end

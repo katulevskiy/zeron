@@ -1,17 +1,148 @@
 #[test]
-fn motion_levels_reuse_density_and_keep_the_center_fixed() {
+fn motion_levels_are_powers_of_two_and_keep_the_center_fixed() {
     let mut levels = std::collections::HashSet::new();
-    for i in 0..100 {
+    let mut held = 0.;
+    for i in 0..300 {
         let v = view(-367.25, 72.5, 1. + i as f32 * 0.01);
-        let work = motion_view(v, W, H);
-        assert!((1. ..=1.31).contains(&(work.scale / v.scale)));
+        let work = motion_view(v, held, W, H, 1.);
+        let k = work.scale / v.scale;
+        assert!((HOLD[0]..=HOLD[1]).contains(&k), "k={k}");
+        assert!(is_pow2(work.scale));
+        assert!(on_grid(grid_view(work, 1.)));
         let center = |x: View| [(W * 0.5 - x.x) / x.scale, (H * 0.5 - x.y) / x.scale];
         for (a, b) in center(v).into_iter().zip(center(work)) {
             assert!((a - b).abs() < 0.001);
         }
+        held = work.scale;
         levels.insert(work.scale.to_bits());
     }
-    assert!(levels.len() <= 4);
+    // 1 to 4 in one direction: one level per octave.
+    assert_eq!(levels.len(), 3);
+    // A new gesture starts at or just below display density.
+    for z in [0.13, 0.5, 0.94, 1., 1.07, 1.2, 3.99, 4., 17.] {
+        let k = motion_view(view(0., 0., z), 0., W, H, 1.).scale / z;
+        assert!((NATURAL_BELOW..2. * NATURAL_BELOW).contains(&k), "z={z} k={k}");
+    }
+}
+
+#[test]
+fn fractional_reversals_keep_the_held_level() {
+    // Pinch jitter and wheel reversals about the 2x boundary, both ways.
+    for (start, path) in [
+        (1.6, &[2.1, 1.95, 2.25, 1.9, 2.29, 2.0][..]),
+        (1.2, &[0.95, 1.05, 0.91, 1.1, 0.905][..]),
+    ] {
+        let held = motion_view(view(0., 0., start), 0., W, H, 1.).scale;
+        for &z in path {
+            assert_eq!(motion_view(view(3., 4., z), held, W, H, 1.).scale, held, "z={z}");
+        }
+    }
+    // Well past either neighbour it moves on, by one octave at a time.
+    assert_eq!(motion_level(2.6, 2., W), Some(4.));
+    assert_eq!(motion_level(0.85, 2., W), Some(1.));
+    // A stale or foreign held value is ignored.
+    assert_eq!(motion_level(1.5, 1.7, W), Some(2.));
+    assert_eq!(motion_level(1.5, 64., W), Some(2.));
+    // A very wide display stays within the work grid's tile span.
+    let wide = 6000.;
+    let lod = motion_level(1.1, 0., wide).unwrap();
+    assert!(is_pow2(lod) && lod / 1.1 * wide <= (MAX_SPAN * TILE) as f32);
+    assert!(motion_level(f32::NAN, 0., W).is_none());
+    assert_eq!(motion_view(view(1., 2., 0.), 0., W, H, 1.).scale, 0.);
+}
+
+#[test]
+fn settling_waits_longer_only_after_sustained_rapid_zoom() {
+    let ms = |d: Duration| d.as_secs_f32() * 1000.;
+    // Precise: small steps a few times a second.
+    let mut speed = 0.;
+    let mut z = 1.;
+    for _ in 0..10 {
+        speed = zoom_speed(speed, z, z * 1.03, Duration::from_millis(180));
+        z *= 1.03;
+        assert!(ms(settle_after(speed)) < 40.);
+    }
+    // One notch after a pause is still precise.
+    let notch = zoom_speed(0., 1., 1.15, Duration::from_millis(900));
+    assert_eq!(settle_after(notch), EXACT_AFTER);
+    // Sustained rapid: 120 Hz pinch at five octaves per second, and a wheel
+    // flick at a notch every 25 ms. Both reach the long wait within ~60 ms.
+    for (step, every, samples) in [(2f32.powf(5. / 120.), 8u64, 8), (1.2, 25, 3)] {
+        let mut speed = 0.;
+        let mut waits = Vec::new();
+        for _ in 0..samples + 6 {
+            speed = zoom_speed(speed, 1., step, Duration::from_millis(every));
+            waits.push(ms(settle_after(speed)));
+        }
+        assert!(waits.windows(2).all(|w| w[1] >= w[0] - 0.01));
+        assert!((80. ..=100.).contains(&waits[samples]), "{waits:?}");
+        assert_eq!(settle_after(speed), EXACT_AFTER_RAPID);
+    }
+    assert_eq!(zoom_speed(f32::NAN, 1., 2., Duration::ZERO), 0.);
+    assert_eq!(zoom_speed(0., 0., 2., Duration::ZERO), 0.);
+}
+
+#[test]
+fn motion_levels_share_one_tile_grid_across_octaves() {
+    for scale in [1., 1.5, 2.] {
+        for n in -3..4 {
+            let parent = View { x: 0., y: 0., scale: 2f32.powi(n) };
+            let child = View { x: 0., y: 0., scale: parent.scale * 2. };
+            assert!(on_grid(parent) && on_grid(child));
+            let scene = |v: View, r: [i32; 4]| r.map(|p| p as f32 / (v.scale * scale));
+            for (i, j) in [(0, 0), (3, -2), (-5, 7)] {
+                let p = scene(parent, region((i, j)));
+                let mut union = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+                for (a, b) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    let c = scene(child, region((2 * i + a, 2 * j + b)));
+                    union = [union[0].min(c[0]), union[1].min(c[1]), union[2].max(c[2]), union[3].max(c[3])];
+                }
+                for (a, b) in p.into_iter().zip(union) {
+                    assert!((a - b).abs() <= a.abs() * 1e-6);
+                }
+            }
+        }
+    }
+    // A motion level never reuses an exact level at the same scale with the
+    // camera's origin, and rest prefers a level a whole pixel away.
+    let level = |x: f32, y: f32, scale: f32| Level {
+        view: View { x, y, scale },
+        painted: [0, 0, 512, 512],
+        tiles: HashMap::new(),
+        used: 0,
+    };
+    let levels = vec![level(-10.3, 4.2, 2.), level(0., 0., 2.), level(0.25, 0.75, 1.)];
+    assert_eq!(level_for(&levels, view(-61.5, 9., 2.), true, 2.), Some(1));
+    assert_eq!(level_for(&levels[..1], view(-61.5, 9., 2.), true, 2.), None);
+    assert_eq!(level_for(&levels, view(-10.3 + 40., 4.2 - 5., 2.), false, 1.), Some(0));
+    assert_eq!(level_for(&levels, view(7., -3., 2.), false, 1.), Some(1));
+    assert_eq!(level_for(&levels, view(7.1, -3., 2.), false, 1.), Some(0));
+    assert_eq!(level_for(&levels, view(0., 0., 1.5), false, 1.), None);
+    // Far out boards keep the camera's origin: any level at the scale serves.
+    assert_eq!(level_for(&levels[..1], view(-9e6, 0., 2.), true, 1.), Some(0));
+}
+
+#[test]
+fn a_reversing_gesture_keeps_one_aligned_level() {
+    let canvas = board(64);
+    let node = node();
+    let mut cache = CanvasCache::default();
+    cache
+        .get_tiles(node, &canvas, view(0., 0., 1.), W, H, 1., false, 0, &mut Vec::new())
+        .unwrap();
+    for (frame, z) in [1.3, 1.42, 1.36, 1.55, 1.33, 1.6, 1.25].into_iter().enumerate() {
+        let v = view(-40. * z, -25. * z, z);
+        cache
+            .get_tiles(node, &canvas, v, W, H, 1., false, frame as u64 + 1, &mut Vec::new())
+            .unwrap();
+        let p = &cache.pyramids[&node];
+        assert_eq!(p.motion, 2.);
+        let held: Vec<_> = p.levels.iter().filter(|l| l.view.scale == 2.).collect();
+        assert_eq!(held.len(), 1);
+        assert!(on_grid(held[0].view));
+        assert!(p.levels.iter().all(|l| l.view.scale == 1. || on_grid(l.view)));
+    }
+    assert!(cache.pyramids[&node].settle > EXACT_AFTER);
 }
 
 #[test]
@@ -203,17 +334,21 @@ fn forecast_preserves_the_zoom_anchor_in_both_directions() {
     let (px, py) = (W * 0.28, H * 0.79);
     for z in [1.1, 0.91] {
         let v = view(px - (px + 15.) * z, py - (py + 42.) * z, z);
-        let ahead = predicted_zoom(prev, v, W, H).unwrap();
-        let step = (ahead.scale / motion_view(v, W, H).scale).log2() * 3.;
+        let ahead = predicted_zoom(prev, v, 0., W, H).unwrap();
+        let step = (ahead.scale / motion_view(v, 0., W, H, 1.).scale).log2();
         assert!((step - (z - 1.).signum()).abs() < 0.001);
         assert!(((px - ahead.x) / ahead.scale - (px + 15.)).abs() < 0.001);
         assert!(((py - ahead.y) / ahead.scale - (py + 42.)).abs() < 0.001);
     }
     for z in [0., 0.25, 1., 1.001, 3., f32::NAN] {
-        assert!(predicted_zoom(prev, view(12., 30., z), W, H).is_none());
+        assert!(predicted_zoom(prev, view(12., 30., z), 0., W, H).is_none());
     }
-    assert!(predicted_zoom(prev, view(0., 0., 1.1), W + 1., H).is_none());
-    assert!(predicted_zoom([0.; 6], view(0., 0., 1.1), W, H).is_none());
+    assert!(predicted_zoom(prev, view(0., 0., 1.1), 0., W + 1., H).is_none());
+    assert!(predicted_zoom([0.; 6], view(0., 0., 1.1), 0., W, H).is_none());
+    // The neighbour of the held level, not of the natural one.
+    let v = view(-30., -20., 2.1);
+    assert_eq!(predicted_zoom([W, H, 1., -10., -10., 2.], v, 2., W, H).unwrap().scale, 4.);
+    assert_eq!(predicted_zoom([W, H, 1., -10., -10., 2.2], v, 4., W, H).unwrap().scale, 2.);
 }
 
 #[test]
@@ -232,11 +367,11 @@ fn late_zoom_samples_do_not_start_a_speculative_level() {
         // Pin the prior sample on either side of the deadline, including
         // when the host preempts this test between the two calls.
         p.zoom.1 = if late {
-            Instant::now() - EXACT_AFTER
+            Instant::now() - p.settle
         } else {
             Instant::now() + Duration::from_secs(30)
         };
-        let next = predicted_zoom(p.viewport, target, w, h).unwrap();
+        let next = predicted_zoom(p.viewport, target, p.motion, w, h).unwrap();
         cache
             .get_tiles(node, &canvas, target, w, h, 1., false, 1, &mut Vec::new())
             .unwrap();
@@ -495,7 +630,7 @@ fn a_fast_zoom_reserves_a_focal_job_even_with_a_full_foreground() {
     let p = cache.pyramids.get_mut(&id).unwrap();
     p.viewport = [1200., 960., 1., 0., 0., 1.];
     p.zoom.1 = Instant::now() + Duration::from_secs(30);
-    let forecast = predicted_zoom(p.viewport, next, 1200., 960.).unwrap();
+    let forecast = predicted_zoom(p.viewport, next, p.motion, 1200., 960.).unwrap();
     cache
         .get_tiles(id, &c, next, 1200., 960., 1., false, 0, &mut vec![])
         .unwrap();

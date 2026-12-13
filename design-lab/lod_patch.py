@@ -20,8 +20,8 @@ def edits(source):
         ("        p.viewport = viewport;", """        let previous = p.viewport;
         // Drop speculative density work when zoom samples are already late.
         // Keep the native three-worker ceiling to leave CPU for presentation.
-        let forecast = if !redrawn && !rescaled && !wait && now.duration_since(p.zoom.1) < EXACT_AFTER {
-            predicted_zoom(previous, view, width, height)
+        let forecast = if !redrawn && !rescaled && !wait && now.duration_since(p.zoom.1) < p.settle {
+            predicted_zoom(previous, view, p.motion, width, height)
         } else { None };
         p.viewport = viewport;"""),
         ("                ring.sort_by(|a, b| distance(a).total_cmp(&distance(b)));", """                // Lead the pan by two frames, at most one ring.
@@ -38,12 +38,26 @@ def edits(source):
         ('/// A tile: its level\'s zoom (bits), column and row.',
          (HERE / 'lod.rs').read_text() + '\n/// A tile: its level\'s zoom (bits), column and row.'),
         ('const TEXTURE_FRAMES: u8 = 8;', 'const TEXTURE_FRAMES: u8 = 24;'),
-        ('    assembling: bool,', '    assembling: bool,\n    covered: bool,'),
-        ('            assembling: false,', '            assembling: false,\n            covered: false,'),
+        ('    assembling: bool,', '''    assembling: bool,
+    covered: bool,
+    /// The power-of-two motion level in use, kept within its band.
+    motion: f32,
+    /// Smoothed zoom speed (octaves per second) and the wait it implies.
+    speed: f32,
+    settle: Duration,'''),
+        ('            assembling: false,', '''            assembling: false,
+            covered: false,
+            motion: 0.,
+            speed: 0.,
+            settle: EXACT_AFTER,'''),
+        ('        if p.zoom.0 != view.scale {\n            p.zoom = (view.scale, now);', '''        if p.zoom.0 != view.scale {
+            p.speed = zoom_speed(p.speed, p.zoom.0, view.scale, now.saturating_duration_since(p.zoom.1));
+            p.settle = settle_after(p.speed);
+            p.zoom = (view.scale, now);'''),
         (section("        // The level of this zoom:", "                p.levels.insert("), """        // During a gesture render a reusable intermediate density. The
         // last step, synchronous captures and edits need the exact scale.
         let camera = view;
-        let due = p.zoom.1 + EXACT_AFTER;
+        let due = p.zoom.1 + p.settle;
         let moving = !wait && !changed && now < due
             && !p.levels.iter().any(|l| l.view.scale == camera.scale);
         let view = if moving {
@@ -51,10 +65,13 @@ def edits(source):
                 p.wake = Some(due);
                 wake_at(due);
             }
-            motion_view(camera, width, height)
+            motion_view(camera, p.motion, width, height, scale)
         } else { camera };
         let preview = view.scale != camera.scale;
-        let mut current = p.levels.iter().position(|l| l.view.scale == view.scale);
+        if preview {
+            p.motion = view.scale;
+        }
+        let mut current = level_for(&p.levels, view, preview, scale);
         if current.is_none() {
 """),
         (section("            } else if p.wake.is_none_or", "        // The cells to show"), """        }

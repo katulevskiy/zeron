@@ -66,13 +66,15 @@ assert(#calls==2 and calls[2]=="right")
 finish("left","ok")
 finish("right","yes")
 assert(not fetches.edge and draw.images.right=="bitmap:yes")
--- Exports bypass distance. Their jobs share requests, never open a fourth slot.
+-- Exports bypass distance. Their jobs share requests and leave the last slot
+-- to whatever comes on screen next.
 for _,k in {"edge","edge","a","b","c"} do want(k) end
 flush()
-assert(#calls==5 and not fetches.c)
+assert(#calls==4 and fetches.edge and fetches.a and not fetches.b)
+finish("edge","ok")
+assert(fetches.b and not fetches.c)
 finish("b","valid")
 assert(fetches.c)
-finish("edge","ok")
 finish("a","corrupt")
 finish("a",nil)
 finish("a","corrupt")
@@ -104,3 +106,111 @@ local got={}
 for _,key in {"Zg","Zm8","Zm9v","old"} do reader(key,function(s) table.insert(got,s) end) end
 assert(table.concat(got,",")=="Zg==,Zm8=,Zm9v,fallback:old")
 print("streaming: local reads, padding, compatibility and large job pressure passed")
+
+-- Frame pacing: decodes that land together are shown a frame at a time within
+-- a pixel budget that halves on a missed frame and grows back on clean ones.
+do
+    local px=function(key) return {x=0,y=0,w=1024,h=1024,key=key} end
+    local nodes={}
+    for i=1,8 do
+        table.insert(nodes,{box={x=(i-1)*60,y=0,w=50,h=50},fill={{src="img:v"..i}}})
+    end
+    local proots=state({{id="P",nodes=nodes}})
+    local pdetach=stream.watch(proots,state({x=0,y=0,zoom=1}),state({w=500,h=300}))
+    local timers,frames,decodes,shown={},{},{},{}
+    local index=0
+    local pui={
+        after=function(_,f) table.insert(timers,f) end,
+        next_frame=function(f)
+            table.insert(frames,f)
+            return true
+        end,
+        decode_image=function(s)
+            return {after=function(_,ok) table.insert(decodes,function() ok(px(s)) end) end}
+        end,
+    }
+    local pdraw={images={},fetch=function(k,cb)
+        cb(k)
+    end}
+    local pwant=stream.queue(pui,pdraw,function(k) table.insert(shown,k) end)
+    local function settle()
+        local n=0
+        while #timers>0 do
+            n+=1
+            assert(n<200,"timers failed to settle")
+            table.remove(timers,1)()
+        end
+    end
+    local function land()
+        -- Every decode in flight finishes in the same instant.
+        while #decodes>0 do
+            local list=decodes
+            decodes={}
+            for _,f in list do f() end
+            settle()
+        end
+    end
+    local function frame(skip)
+        index+=1+(skip or 0)
+        local list=frames
+        frames={}
+        local before=#shown
+        for _,f in list do f(index,1000/120) end
+        settle()
+        return #shown-before
+    end
+    stream.moved(true)
+    settle()
+    land()
+    -- The first picture of a burst is shown at once, the rest wait for frames.
+    assert(#shown==1,"first: "..#shown)
+    pwant("thumb")
+    settle()
+    land()
+    assert(#shown==1 and #frames==1,"a burst was shown in one go")
+    -- Budget 2 Mpx: two 1 Mpx pictures per frame, never the ask ahead of
+    -- anything visible.
+    assert(frame()==2)
+    assert(frame(2)==1,"a missed frame did not halve the budget")
+    assert(frame(5)==1,"the floor must still show one picture a frame")
+    local thumb_at=nil
+    local guard=0
+    while #frames>0 do
+        guard+=1
+        assert(guard<40)
+        frame()
+    end
+    for i,k in shown do if k=="thumb" then thumb_at=i end end
+    assert(#shown==9 and thumb_at==9,"order: "..table.concat(shown,","))
+    for i=1,8 do assert(type(pdraw.images["v"..i])=="table") end
+    -- Clean full frames grow the budget back.
+    local more={}
+    for i=1,12 do table.insert(more,"g"..i) end
+    for _,k in more do pwant(k) end
+    settle()
+    land()
+    local per={}
+    while #frames>0 do table.insert(per,frame()) end
+    assert(per[#per-1]==2 or per[#per]==2,"budget never grew back: "..table.concat(per,","))
+    pdetach()
+    -- A host that declines a frame (unmounted, virtual) falls back to timers.
+    local odraw={images={},fetch=function(k,cb)
+        cb(k)
+    end}
+    local oshown,otimers={},{}
+    local oui={
+        after=function(_,f) table.insert(otimers,f) end,
+        next_frame=function() return false end,
+        decode_image=function(s) return {after=function(_,ok) ok(px(s)) end} end,
+    }
+    local owant=stream.queue(oui,odraw,function(k) table.insert(oshown,k) end)
+    for i=1,6 do owant("o"..i) end
+    local n=0
+    while #otimers>0 do
+        n+=1
+        assert(n<200)
+        table.remove(otimers,1)()
+    end
+    assert(#oshown==6,"timer fallback lost pictures: "..#oshown)
+end
+print("streaming: frame pacing, adaptive budget, ask order and timer fallback passed")

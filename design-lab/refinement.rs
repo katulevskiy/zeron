@@ -37,6 +37,7 @@ fn refinement(
         }
     };
     let focus = [pivot(0, camera.x), pivot(1, camera.y)];
+    let dense = work.scale >= camera.scale * 1.7;
     let mut cut = Vec::with_capacity(cells.len());
     let mut indices = [None; 3];
     indices[0] = Some(at);
@@ -59,12 +60,14 @@ fn refinement(
         let priority = 100 * rank as i32 - (distance * 40.).min(800.) as i32;
         // A feature subtending less than one pixel may share its
         // parent. Fine edges and type always target full resolution.
+        // A work level well above display density (a held power-of-two
+        // level) loses nothing visible by stepping one more parent down.
         let depth = if distance < 1.1 || rank >= 3 {
             0
         } else if rank == 1 && distance > 2.5 {
             2
         } else {
-            1
+            1 + usize::from(dense)
         };
         let mut chosen = (priority, at, cell);
         for d in (1..=depth).rev() {
@@ -77,11 +80,12 @@ fn refinement(
             };
             let idx = if let Some(i) = indices[d] {
                 i
-            } else if let Some(i) = self
-                .levels
-                .iter()
-                .position(|l| l.view.scale == parent.scale)
+            } else if let Some(i) = (self.levels.iter())
+                .position(|l| l.view.scale == parent.scale && l.view.x == parent.x && l.view.y == parent.y)
+                .or_else(|| self.levels.iter().position(|l| l.view.scale == parent.scale))
             {
+                // Prefer the parent on the same grid: its tile is exactly
+                // the four children's footprint.
                 i
             } else if self.levels.len() < MAX_LEVELS {
                 self.levels.push(Level {

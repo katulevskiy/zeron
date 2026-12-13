@@ -126,7 +126,7 @@ const MAX_LEVELS: usize = 12;""",
                 let level = p.levels.remove(old);
                 p.bytes -= level.tiles.len() * TILE_BYTES;
                 self.retired.extend(level.tiles.values().map(|t| t.image.id()));
-                current = p.levels.iter().position(|l| l.view.scale == view.scale);
+                current = level_for(&p.levels, view, preview, scale);
             }
         }
         if current.is_none() {

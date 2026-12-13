@@ -169,13 +169,50 @@ local function large(key: string)
     return key:sub(1,3)=="p1-" and (tonumber(key:sub(20),16) or 0)>=512*1024
 end
 
--- Visible work may use every slot; speculative work (rank below 2) never takes
--- the last one, so a newly visible picture always starts at once.
+-- Visible work may use every slot; speculative work (rank below 2) and asks
+-- from outside the board (thumbnails, exports: `want`) never take the last
+-- one, so a newly visible picture always starts at once.
 local SLOTS, GUESSES = 3, 2
+-- An ask from `want` ranks above every guess and below anything on screen.
+local ASKED = 1.95
+-- Decoded but not yet shown pictures beyond which no more speculation starts.
+local HELD = 6
+-- Decodes run off the main thread, but a picture's first draw uploads it
+-- whole. Decodes that land together are shown a frame at a time, within a
+-- budget of pixels that halves when a frame is missed and grows back while
+-- frames keep up. Each frame shows at least one, so a burst always drains.
+M.budget = {start=2^21, min=2^18, max=2^24, unknown=2^18, share=0.35}
+local cpu = if os.clock then os.clock else function() return 0 end
+local function pixels(bitmap: any): number
+    if bitmap==false then return 0 end
+    local t = type(bitmap)
+    if t~="table" and t~="userdata" then return M.budget.unknown end
+    local ok,w,h = pcall(function() return bitmap.w,bitmap.h end)
+    if ok and type(w)=="number" and type(h)=="number" then return math.max(0,w*h) end
+    return M.budget.unknown
+end
+local function moving(now: number): boolean
+    for target in views do
+        local last = target.last
+        if last and target.vel and now-last.at<=STALE then return true end
+    end
+    return false
+end
+
 function M.queue(ui: any, draw: any, done: (string) -> ()): (string) -> ()
     local big=false
     local jobs, running, sequence, scheduled = {},0,0,false
     local guessing=0
+    -- Decoded pictures waiting for a frame, and the pacing state.
+    local ready = {}
+    local budget, interval = M.budget.start, 1000/120
+    local framed, timed = false, false -- a frame or a timer pass is pending
+    local holding = false -- a timer releases guesses held back mid-gesture
+    local last_index, last_spent, last_full, last_at = nil, 0, false, -math.huge
+    local function ms_now(): number
+        local ok,t = pcall(function() return if ui.now then ui.now() else M.clock()*1000 end)
+        return if ok and type(t)=="number" then t else 0
+    end
     local function add(key,force)
         if draw.images[key]~=nil then return end
         if not jobs[key] then
@@ -184,7 +221,31 @@ function M.queue(ui: any, draw: any, done: (string) -> ()): (string) -> ()
         end
         if force then jobs[key].force=true end
     end
-    local pump
+    -- Every pending picture's rank (score on screen, else the prediction),
+    -- and the pictures in board order, which breaks ties.
+    local function ranks(now)
+        local out, keys, any = {}, {}, false
+        for target in views do
+            local v = camera(target)
+            if v and not target.last then sample(target,now) end
+            for _,root in target.roots:peek() do
+                for _,pic in pictures(root) do
+                    if draw.images[pic.key]~=nil then continue end
+                    any=true
+                    local b=pic.box
+                    local rank=if b then score(v,b.x,b.y,b.w,b.h) else 1
+                    if b and v and rank<2 then
+                        rank=math.max(rank,predicted(target,now,b.x,b.y,b.w,b.h) or 0)
+                    end
+                    local had=out[pic.key]
+                    if not had then table.insert(keys,pic.key) end
+                    if rank>(had or -1) then out[pic.key]=rank end
+                end
+            end
+        end
+        return out, any, keys
+    end
+    local pump, pass
     local function schedule()
         if scheduled or running>=SLOTS then return end
         scheduled=true
@@ -192,6 +253,107 @@ function M.queue(ui: any, draw: any, done: (string) -> ()): (string) -> ()
             scheduled=false
             pump()
         end)
+    end
+    -- The next pass: on the host's next frame where it has one, else a timer.
+    local function request(wait: number?)
+        if framed or timed then return end
+        if not wait and ui.next_frame then
+            framed=true
+            local ok,took=pcall(ui.next_frame,function(index,ms)
+                framed=false
+                pass(index,ms)
+            end)
+            if ok and took then return end
+            framed=false
+            last_index=nil
+        end
+        timed=true
+        ui.after(wait or (if last_full then interval else 0),function()
+            timed=false
+            pass(nil,nil)
+        end)
+    end
+    local function commit(item)
+        local j=item.job
+        jobs[j.key]=nil
+        draw.images[j.key]=item.bitmap
+        done(j.key)
+    end
+    function pass(index: number?, ms: number?, release: boolean?)
+        if type(ms)=="number" and ms>0 then interval=ms end
+        if index and last_index and last_spent>0 then
+            -- A skipped frame after one that showed pictures: the uploads
+            -- (or anything else) missed vsync, so show less per frame.
+            if index>last_index+1 then
+                budget=math.max(M.budget.min,budget*0.5)
+            elseif last_full then
+                budget=math.min(M.budget.max,budget*1.25)
+            end
+        end
+        last_index=index
+        last_spent,last_full=0,false
+        if #ready==0 then return end
+        local now = M.clock()
+        local still = release or not moving(now)
+        if #ready>1 or not still then
+            local rank = ranks(now)
+            for _,item in ready do
+                local j=item.job
+                item.rank = if j.force then math.max(rank[j.key] or 0,ASKED) else rank[j.key] or 0
+            end
+            table.sort(ready,function(a,b)
+                return if a.rank==b.rank then a.job.seq<b.job.seq else a.rank>b.rank
+            end)
+        end
+        local started, spent, left, held = cpu(), 0, {}, false
+        local cap = interval*M.budget.share/1000
+        for i,item in ready do
+            -- A guess the camera has not reached waits while it moves: its
+            -- upload would land mid-gesture for nothing on screen.
+            if not still and item.bitmap and (item.rank or 0)<2 and not item.job.force then
+                held=true
+                table.insert(left,item)
+                continue
+            end
+            local cost=pixels(item.bitmap)
+            if spent>0 and (spent+cost>budget or cpu()-started>cap) then
+                last_full=true
+                for k=i,#ready do
+                    local rest=ready[k]
+                    if not table.find(left,rest) then table.insert(left,rest) end
+                end
+                break
+            end
+            spent+=math.max(cost,1)
+            commit(item)
+        end
+        ready=left
+        last_spent,last_at=spent,ms_now()
+        if #ready==0 then return end
+        if held and not last_full then
+            -- Only held guesses remain: a camera change looks again (pump),
+            -- and they are shown regardless once the camera may have stopped.
+            if not holding then
+                holding=true
+                ui.after(STALE*1000+16,function()
+                    holding=false
+                    pass(nil,nil,true)
+                end)
+            end
+        else
+            request()
+        end
+    end
+    local function stage(j,bitmap)
+        table.insert(ready,{job=j,bitmap=bitmap})
+        -- A lone picture with no pass pending and none this frame: show it
+        -- now, so a first draw or a single new picture waits for nothing.
+        if #ready==1 and not framed and not timed and not holding
+            and (last_spent==0 or ms_now()-last_at>=interval) then
+            pass(nil,nil)
+        else
+            request()
+        end
     end
     wake=schedule
     local function launch(j)
@@ -215,9 +377,7 @@ function M.queue(ui: any, draw: any, done: (string) -> ()): (string) -> ()
                     schedule()
                 end)
             else
-                jobs[j.key]=nil
-                draw.images[j.key]=bitmap or false
-                done(j.key)
+                stage(j,bitmap or false)
             end
             schedule()
         end
@@ -236,44 +396,38 @@ function M.queue(ui: any, draw: any, done: (string) -> ()): (string) -> ()
     end
     function pump()
         if not draw.fetch then return end
-        dormant=true
         local now = M.clock()
+        local rank, any, keys = ranks(now)
+        dormant = not any
+        -- A camera change may have brought a held guess on screen.
+        if #ready>0 then request() end
         for _,j in jobs do j.rank=nil end
-        for target in views do
-            local v = camera(target)
-            if v and not target.last then sample(target,now) end
-            for _,root in target.roots:peek() do
-                for _,pic in pictures(root) do
-                    if draw.images[pic.key]~=nil then continue end
-                    dormant=false
-                    local b=pic.box
-                    local rank=if b then score(v,b.x,b.y,b.w,b.h) else 1
-                    if b and v and rank<2 then
-                        rank=math.max(rank,predicted(target,now,b.x,b.y,b.w,b.h) or 0)
-                    end
-                    if rank==0 then continue end
-                    add(pic.key,false)
-                    local j=jobs[pic.key]
-                    j.rank=math.max(j.rank or 0,rank)
-                end
-            end
+        for _,key in keys do
+            local r=rank[key]
+            if r==0 then continue end
+            add(key,false)
+            jobs[key].rank=r
         end
         local pending={}
         for key,j in jobs do
             if j.started then continue end
-            if j.force then j.rank=4 end
+            if j.force then j.rank=math.max(j.rank or 0,ASKED) end
             if not j.rank then jobs[key]=nil else table.insert(pending,j) end
         end
         table.sort(pending,function(a,b)
             return if a.rank==b.rank then a.seq<b.seq else a.rank>b.rank
         end)
         for _,j in pending do
-            if running>=SLOTS or (j.rank<=1 and running>=1) then break end
+            if running>=SLOTS then break end
             if j.rank<2 then
                 -- Ranks are sorted: nothing visible is left to start.
-                if running>=SLOTS-1 or guessing>=GUESSES then break end
-                -- A guess never claims the single large-image lane.
-                if j.rank>1 and large(j.key) then continue end
+                if running>=SLOTS-1 then break end
+                if not j.force then
+                    if j.rank<=1 and running>=1 then break end
+                    if guessing>=GUESSES or #ready>=HELD then continue end
+                    -- A guess never claims the single large-image lane.
+                    if j.rank>1 and large(j.key) then continue end
+                end
             end
             if big and large(j.key) then continue end
             launch(j)

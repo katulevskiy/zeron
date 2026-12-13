@@ -447,7 +447,7 @@ local function request(s: any, interval: number, t: number)
 			if src then src.sent = true end
 			local rtt = now() - t
 			s.rtt = if s.rtt then s.rtt * 0.7 + rtt * 0.3 else rtt
-			U.decode_image(r.base64):after(function(bitmap: any)
+			U.decode_image(r.base64, true):after(function(bitmap: any)
 				if not current() then
 					return
 				end

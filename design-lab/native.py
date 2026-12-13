@@ -81,9 +81,10 @@ def prepare():
                         }
                     }
                     Ok(Value::List(paths.iter().map(|p| file_value(p)).collect()))""")])
+    import board_patch_native as board
     import frame_clock_patch
     update("timers", frame_clock_patch.TIMERS)
-    update("node", frame_clock_patch.NODE + [
+    update("node", frame_clock_patch.NODE + board.NODE + [
         ("impl UserData for BitmapUd {", "impl UserData for BitmapUd {\n"+(HERE/"bitmap.rs").read_text()),
         ("pub aux_click: Option<Handler>,", """pub aux_click: Option<Handler>,
     pub aux_press: Option<Handler>,
@@ -95,13 +96,15 @@ def prepare():
     update("lower", [(anchor, (HERE/'middle.rs').read_text()+anchor)])
     import lod_patch, hierarchy_patch
     import tile_patch
+    import gpu_parent_patch as parents
+    board.install(base)
     import raster_patch
-    update("lib", raster_patch.RENDERER + [lod_patch.renderer], "zgx-gpu")
+    update("lib", raster_patch.RENDERER + [lod_patch.renderer] + board.RENDERER + parents.RENDERER, "zgx-gpu")
     update("draw", lod_patch.FILTER, "zgx-gpu", "wgsl")
-    update("canvas/tiles", tile_patch.EDITS + raster_patch.TILES + [lod_patch.edits] + hierarchy_patch.TILES + frame_clock_patch.TILES, "zgx-gpu")
-    update("canvas/tiles/tests", frame_clock_patch.TESTS + [("use super::*;", "use super::*;\n" + (HERE/"tests/lod.rs").read_text())], "zgx-gpu")
+    update("canvas/tiles", tile_patch.EDITS + raster_patch.TILES + [lod_patch.edits] + hierarchy_patch.TILES + frame_clock_patch.TILES + parents.TILES, "zgx-gpu")
+    update("canvas/tiles/tests", frame_clock_patch.TESTS + [("use super::*;", "use super::*;\n" + (HERE/"tests/lod.rs").read_text())] + parents.TESTS, "zgx-gpu")
     import pacing_patch
-    update("canvas", pacing_patch.BACKDROPS + raster_patch.CANVAS + hierarchy_patch.CANVAS + frame_clock_patch.CANVAS, "zgx-gpu")
+    update("canvas", pacing_patch.BACKDROPS + raster_patch.CANVAS + hierarchy_patch.CANVAS + frame_clock_patch.CANVAS + board.CANVAS + parents.CANVAS, "zgx-gpu")
     update("application", pacing_patch.APPLICATION + frame_clock_patch.APPLICATION, "zgx-desktop")
     update("lib", pacing_patch.LOADED + frame_clock_patch.HOST)
     update("elements_report", pacing_patch.ELEMENTS)

@@ -1,9 +1,16 @@
             // Reserve one focal tile during a fast zoom in. The rest
             // of this queue follows visible tiles across all canvases and
             // has no dedicated memory pool. A reversal drops queued work.
+            // Zooming out, each coarser tile covers four finer ones and is
+            // the only source for the edges the zoom exposes: queue more
+            // of them, the switch footprint around the viewport too, and
+            // reserve two central ones during a fast zoom out.
             let rapid = camera.scale > previous[5] * 1.035;
-            if let Some(next) = forecast.filter(|_| preview && (visible < 6 || rapid) && p.bytes < TILE_BUDGET) {
-                let existing = p.levels.iter().position(|l| l.view.scale == next.scale);
+            let outward = camera.scale < previous[5];
+            let receding = camera.scale * 1.035 < previous[5];
+            let (most, focal) = if outward { (24, 2 * usize::from(receding)) } else { (6, usize::from(rapid)) };
+            if let Some(next) = forecast.filter(|_| preview && (visible < 6 || focal > 0) && p.bytes < TILE_BUDGET) {
+                let existing = level_for(&p.levels, next, true, scale);
                 if existing.is_some() || p.levels.len() < MAX_LEVELS {
                     let idx = existing.unwrap_or_else(|| {
                         let next = grid_view(next, scale);
@@ -20,7 +27,14 @@
                         super::whole((next.x - future.view.x) * scale),
                         super::whole((next.y - future.view.y) * scale),
                     ];
-                    let (_, mut ahead, _) = visible_cells(future.painted, offset, size);
+                    // The coarser level takes over once the held one is past
+                    // its band, slightly beyond the forecast viewport.
+                    let pad = |side: i32| if outward {
+                        (side as f32 * (HOLD[1] * 0.5 - 1.).max(0.) * 0.5).ceil() as i32 + 1
+                    } else { 0 };
+                    let (px, py) = (pad(size[0]), pad(size[1]));
+                    let (_, mut ahead, _) = visible_cells(future.painted,
+                        [offset[0] + px, offset[1] + py], [size[0] + 2 * px, size[1] + 2 * py]);
                     if rapid {
                         let k = next.scale / camera.scale;
                         let pivot = |a: f32, b: f32| (b - k*a)*scale/(1.-k);
@@ -33,9 +47,9 @@
                         };
                         ahead.sort_unstable_by(|a,b|dist(a).total_cmp(&dist(b)));
                     }
-                    let mut promoted = false;
-                    for cell in ahead.iter().take(6) {
-                        if promoted && visible >= 6 {break;}
+                    let mut promoted = 0;
+                    for cell in ahead.iter().take(most) {
+                        if promoted > 0 && promoted >= focal && visible >= 6 {break;}
                         let key = (future.view.scale.to_bits(), cell.0, cell.1);
                         if future.tiles.contains_key(cell) || p.failed.contains(&key) { continue; }
                         let task = p.tasks.entry(key).or_insert_with(|| Arc::new(Task {
@@ -50,10 +64,10 @@
                             cancel: Arc::default(),
                             landed: p.landed.clone(),
                         }));
-                        if rapid && !promoted {
-                            wanted.insert(visible.min(2), task.clone());
+                        if promoted < focal {
+                            wanted.insert(visible.min(2 + promoted), task.clone());
                             visible += 1;
-                            promoted = true;
+                            promoted += 1;
                         } else if visible < 6 {
                             wanted.push(task.clone());
                         } else { break; }
