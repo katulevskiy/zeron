@@ -44,6 +44,10 @@ class FramePatch(unittest.TestCase):
         canvas = (self.root / "tab/canvas.luau").read_text()
         if "design-frames-" not in canvas:
             frame_patch.integrate(self.root, patch)
+        elif "frame_hits" not in canvas:
+            # an assembly from before LABELS: bring it up to this patch
+            (self.root / "tab/frame_marks.luau").write_text(frame_patch.MODULE)
+            patch(self.root, "tab/canvas", frame_patch.LABELS)
         self.canvas = (self.root / "tab/canvas.luau").read_text()
         self.fx = (self.root / "tab/agent_fx.luau").read_text()
 
@@ -68,13 +72,13 @@ class FramePatch(unittest.TestCase):
         start = self.canvas.index("local function frame_labels(")
         end = self.canvas.index("return ui.overlay(with_aux({", start)
         block = self.canvas[start:end]
-        self.assertIn("view = function(): any", block)
-        self.assertIn("return view:get() or", block)
-        self.assertIn("zoom = frame_zoom:get()", block)
-        # its draw reads the zoom state, never the view itself
+        # Read the camera in this draw. A canvas_view attribute would force
+        # glyphs back into the raster pyramid and blur them during motion.
+        self.assertNotIn("view = function(): any", block)
         draw = block[block.index("draw = function"):]
-        self.assertNotIn("view:get()", draw)
-        self.assertNotIn("view:peek()", draw)
+        self.assertIn("local camera = view:get()", draw)
+        self.assertIn("project_marks(c, camera, _w, _h, FrameMarks,", draw)
+        self.assertIn("zoom = camera.zoom", draw)
         # under the selection's marks, over agent_fx
         self.assertIn("if selectedOnly then shown:get() else nil", draw)
         self.assertLess(self.canvas.index("AgentFx.Layer("), self.canvas.index("frame_labels(false), frame_labels(true)"))
@@ -100,7 +104,18 @@ class FramePatch(unittest.TestCase):
     def test_module_tests(self):
         r = luau(str(HERE / "tests/frame_marks_test.luau"), "-a", frame_patch.MODULE)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        self.assertIn("9 passed", r.stdout)
+        self.assertIn("13 passed", r.stdout)
+
+    def test_name_hits_follow_the_drawn_names(self):
+        start = self.canvas.index("local function label_at(")
+        body = self.canvas[start:self.canvas.index("\n\tend\n", start)]
+        self.assertIn("FrameMarks.hit_w(frame_hits, n, r[3])", body)
+        self.assertNotIn("6.5 *", body)
+        self.assertLess(self.canvas.index("local frame_hits"), start)
+        labels = self.canvas[self.canvas.index("local function frame_labels("):]
+        self.assertIn("hits = frame_hits,", labels[:labels.index("return ui.overlay(")])
+        # every press path still asks label_at first
+        self.assertEqual(self.canvas.count("label_at(e.local_x, e.local_y)"), 2)
 
     def test_needs_speed_patch_first(self):
         other = self.tmp / "early"

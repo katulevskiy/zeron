@@ -45,13 +45,14 @@ def prepare():
             manifest.write_text(spec)
         overrides.append(str(manifest.parent))
 
-    def update(name, replacements, crate="zgx-script"):
-        path = 'crates/'+crate+'/src/'+name+'.rs'
+    def update(name, replacements, crate="zgx-script", ext="rs"):
+        path = 'crates/'+crate+'/src/'+name+'.'+ext
         s = subprocess.check_output(['git','-C',src,'show',REV+':'+path],text=True)
-        for old, new in replacements:
-            if s.count(old)!=1:
-                raise ValueError("Missing anchor in "+name)
-            s=s.replace(old,new)
+        for edit in replacements:
+            for old, new in (edit(s) if callable(edit) else [edit]):
+                if s.count(old) != 1:
+                    raise ValueError(f"Missing or duplicate anchor in {name}: {old[:64]}")
+                s = s.replace(old, new)
         if s != (base/path).read_text():
             (base/path).write_text(s)
 
@@ -90,10 +91,13 @@ def prepare():
         "on_aux_click" =>''')])
     anchor = "    if let Some(handler) = &rare.aux_click {"
     update("lower", [(anchor, (HERE/'middle.rs').read_text()+anchor)])
+    import lod_patch
     import tile_patch
     import raster_patch
-    update("lib", raster_patch.RENDERER, "zgx-gpu")
-    update("canvas/tiles", tile_patch.EDITS + raster_patch.TILES, "zgx-gpu")
+    update("lib", raster_patch.RENDERER + [lod_patch.renderer], "zgx-gpu")
+    update("draw", lod_patch.FILTER, "zgx-gpu", "wgsl")
+    update("canvas/tiles", tile_patch.EDITS + raster_patch.TILES + [lod_patch.edits], "zgx-gpu")
+    update("canvas/tiles/tests", [("use super::*;", "use super::*;\n" + (HERE/"tests/lod.rs").read_text())], "zgx-gpu")
     import pacing_patch
     update("canvas", pacing_patch.BACKDROPS + raster_patch.CANVAS, "zgx-gpu")
     update("application", pacing_patch.APPLICATION, "zgx-desktop")

@@ -48,7 +48,11 @@ Boards with more than six screens open with up to two full screens and a lightwe
 
 Pictures load on demand in the viewport and a 192-point margin. Three dots mark a pending picture. An amber exclamation mark indicates a missing or failed image. The window shares requests across panes, retries failed reads twice and runs up to three reads and decodes at a time, including at most one large picture (512 KiB or more with a size-bearing key). Exports can request offscreen images.
 
-The interactive window lays out up to four screens at a time for paginated scene requests. Large drawings start on tile workers. The shared cache for converted pixels is limited to 64 MiB and 256 images. On boards over 1,600 nodes, loading an image only invalidates the affected drawing items. Moving an ordinary screen leaves the other screens' labels and shader layers in place. Coarse wheel zoom takes 32 ms to reach its exact target. Small deltas, pinch gestures and reduced motion use direct zoom.
+The interactive window lays out up to four screens at a time for paginated scene requests. Large drawings start on tile workers. The shared cache for converted pixels is limited to 64 MiB and 256 images. On boards over 1,600 nodes, loading an image only invalidates the affected drawing items. Moving an ordinary screen leaves the other screens' labels and shader layers in place.
+
+Coarse wheel steps share one cursor-anchored animation. Rapid reversals change the destination immediately. Pinch gestures, small deltas from rest and reduced motion remain direct. Frame titles use screen-space glyphs at 12 points with cached widths and stepped truncation. The editor hides names where adjacent frames would collide.
+
+During zoom, workers reuse three tile densities per doubling of scale. The GPU resamples cached tiles and fills gaps from adjacent levels. After 15 ms at a stable zoom, workers target the exact scale. When a complete preview is available, the renderer stages uploads and swaps in the new tiles together. Synchronous captures still use exact resolution.
 
 To measure visible updates, open the Lab on your own private scale-1 agent display. Set its mode with `agent-display sway "$id" 'output HEADLESS-1 mode --custom 1920x1080@120Hz'`. Frame a continuously animated shader and keep the camera still. Run `design-lab/tests/frame_probe.sh "$id" X Y WIDTH EVEN_HEIGHT` over a region where both halves animate. The probe needs a C compiler, Wayland client headers, wayland-scanner and Cargo's cached wayland-protocols-wlr crate. It compares adjacent pixel buffers for 20 seconds without saving them. Check the measured sample rate since virtual display periods can round to whole milliseconds. A split update means only one half changed. Pause playback and repeat to check for unrelated motion.
 
@@ -154,6 +158,7 @@ luau design-lab/tests/animation_test.luau
 luau design-lab/tests/pages_test.luau
 luau design-lab/tests/streaming_test.luau
 luau design-lab/tests/wheel_test.luau
+luau design-lab/tests/project_marks_test.luau
 luau design-lab/tests/stream_test.luau
 python3 -B design-lab/tests/timeline_patch_test.py
 python3 -B design-lab/tests/pin_storage_patch_test.py

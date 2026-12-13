@@ -224,4 +224,142 @@ test("moving a selection preserves a single title and status badge", function()
     assert(#texts(moving)==2 and texts(moving)[1].args[2]==218 and badge_of(moving))
 end)
 
+local function stack(gap, name)
+	-- f2 above f1, `gap` Canvas units between f2's bottom and f1's top
+	local function frame(id, y, nm)
+		return { id = id, it = { t = "frame", name = nm, box = { w = 1400, h = 400 } }, bounds = { 100, y, 1400, 400 }, m = ident(100, y), parent = "" }
+	end
+	return {
+		kids = { [""] = { "f1", "f2" } },
+		by = { f1 = frame("f1", 1000, name or "Lower screen"), f2 = frame("f2", 1000 - gap - 400, "Upper screen") },
+	}
+end
+
+local function title_texts(c)
+	local out = {}
+	for _, k in texts(c) do
+		if k.args[4].baseline == "bottom" then
+			out[k.args[1]] = k
+		end
+	end
+	return out
+end
+
+test("titles: 12 px on screen at any zoom, strong colour, no text measured again", function()
+	local name = "Steady title " .. tostring(os.clock())
+	local i = stack(4000, name)
+	local o = opts(i, 1, nil)
+	o.wip_ids = {}
+	local counted = 0
+	local function counting()
+		local c = fake()
+		local m = c.measure_text
+		function c:measure_text(t, mo)
+			counted += 1
+			return m(self, t, mo)
+		end
+		return c
+	end
+	for _, z in { 0.5, 1, 2, 3.7 } do
+		o.zoom = z
+		local c = counting()
+		M.draw(c, o)
+		local t = title_texts(c)[name]
+		assert(t, `no title at zoom {z}`)
+		assert(math.abs(t.args[4].size * z - M.TITLE_SIZE) < 1e-9, "title not 12 px on screen")
+		assert(t.args[4].color == LOOK.name_hover, "title not in the strong text colour")
+	end
+	local first = counted
+	assert(first > 0)
+	for _, z in { 0.5, 1, 2, 3.7 } do
+		o.zoom = z
+		M.draw(counting(), o)
+	end
+	assert(counted == first, `measured again on zoom: {counted - first}`)
+end)
+
+test("titles: a cut changes in steps, not every zoom frame", function()
+	local long = string.rep("Checkout flow / Payment step ", 4)
+	local seen, last, changes = {}, nil, 0
+	-- a slow pinch: the frame from 200 to 440 px wide in 1 px steps
+	for px = 200, 440 do
+		local o = opts(stack(4000, long), px / 1400, nil)
+		o.wip_ids = {}
+		local c = fake()
+		M.draw(c, o)
+		local shown = nil
+		for s, _ in title_texts(c) do
+			if s ~= "Upper screen" then
+				shown = s
+			end
+		end
+		assert(shown and string.find(shown, "…$"), "long name not cut")
+		local tw = c:measure_text(shown, { size = M.TITLE_SIZE })
+		assert(M.TITLE_LEAD + tw <= px, "cut name wider than its Screen")
+		if shown ~= last then
+			changes += 1
+			last = shown
+		end
+		seen[shown] = true
+	end
+	assert(changes <= math.ceil(240 / M.TITLE_STEP) + 1, `cut changed {changes} times`)
+	assert(changes >= 2)
+end)
+
+test("titles: hidden when a Screen above is in the band, hit region follows", function()
+	local i = stack(100) -- 100 Canvas units between them
+	local hits = {}
+	local o = opts(i, 1, nil)
+	o.wip_ids, o.hits = {}, hits
+	local c = fake()
+	M.draw(c, o)
+	local t = title_texts(c)
+	assert(t["Lower screen"] and t["Upper screen"], "both names at zoom 1")
+	local tw = c:measure_text("Lower screen", { size = M.TITLE_SIZE })
+	assert(math.abs(hits.f1 - (M.TITLE_LEAD + tw + 4)) < 1e-9, "hit width not the drawn name's")
+	assert(M.hit_w(hits, i.by.f1, 1400) == hits.f1)
+
+	o.zoom = 0.1 -- 10 px between them: the lower name would print over the upper Screen
+	c = fake()
+	M.draw(c, o)
+	t = title_texts(c)
+	assert(t["Lower screen"] == nil, "lower name printed over the Screen above")
+	assert(t["Upper screen"], "upper name kept")
+	assert(hits.f1 == false and M.hit_w(hits, i.by.f1, 140) == nil, "hidden name still hit")
+	assert(type(hits.f2) == "number")
+
+	-- dragged (a live box): drawn whatever is above
+	o.sel.f1, o.selectedOnly, o.boxes = true, true, { f1 = { bounds = { 100, 1000, 1400, 400 } } }
+	c = fake()
+	M.draw(c, o)
+	assert(title_texts(c)["Lower screen"], "dragged Screen lost its name")
+end)
+
+test("titles: none on a narrow Screen, nothing to hit; never drawn falls back", function()
+	local hits = {}
+	local o = opts(stack(4000), 20 / 1400, nil)
+	o.wip_ids, o.hits = {}, hits
+	local c = fake()
+	M.draw(c, o)
+	assert(next(title_texts(c)) == nil and #c.calls == 0, "drew on a 20 px Screen")
+	assert(hits.f1 == false and hits.f2 == false)
+	local n = { id = "x", it = { name = "abc" } }
+	assert(M.hit_w({}, n, 300) == 8 + 6.5 * 3)
+	assert(M.hit_w({}, n, 20) == nil)
+end)
+
+test("titles: offscreen frames emit no geometry or hit regions", function()
+	local o = opts(stack(100), 1, nil)
+	o.wip_ids, o.hits = {}, {}
+	o.titleClip = {0, 950, 1500, 1100}
+	local c = fake()
+	M.draw(c, o)
+	local t = title_texts(c)
+	assert(t["Lower screen"] and not t["Upper screen"] and o.hits.f2 == false)
+	o.titleClip = {1600, 0, 2400, 1100}
+	c = fake()
+	M.draw(c, o)
+	assert(#c.calls == 0 and o.hits.f1 == false)
+end)
+
 print(`{passed} passed`)
