@@ -755,9 +755,11 @@ end
 
 function M.mask(text, glyph, done)
     service():call("live_frame", {id=if glyph then "glyph/shader/chrome-pro" else "shader/chrome-pro",
-        text=text,field=true,wait=7}, {timeout=8}):after(function(r)
+        text=text,field=true,contour=true,wait=7}, {timeout=8}):after(function(r)
         if not r or not r.base64 then done(nil) return end
-        the_ui().decode_image(r.base64):after(done,function() done(nil) end)
+        the_ui().decode_image(r.base64):after(function(bitmap)
+            done(bitmap, r.contour == true)
+        end,function() done(nil) end)
     end,function() done(nil) end)
 end
 

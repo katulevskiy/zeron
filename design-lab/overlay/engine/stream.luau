@@ -74,6 +74,10 @@ return function(z, serve, lookup, worker_state)
         if args.field == true and shader == "chrome-pro" then
             req.field = true
             key ..= "\0field"
+            if args.contour == true then
+                req.contour = true
+                key ..= "\0contour"
+            end
         end
         if shader == "chrome-pro" or glyph == 1 then req.width,req.height=768,432 end
         if args.inputId then
@@ -155,6 +159,7 @@ return function(z, serve, lookup, worker_state)
         local reply
         if type(args.base64) == "string" and args.base64 ~= "" and #args.base64 < 3000000 then
             reply = {base64=args.base64}
+            if frame.request.contour and args.contour == true then reply.contour = true end
         else
             reply = {error="Unable to play this shader", kind="failed",
                 detail=if type(args.error) == "string" then string.sub(args.error, 1, 200) else nil}

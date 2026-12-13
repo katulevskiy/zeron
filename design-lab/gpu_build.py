@@ -119,6 +119,13 @@ fn labBackdrop(uv:vec2f)->vec4f {
         out,
         flags=re.DOTALL,
     )
+    if shape:
+        out += """
+var<private> labContour:bool;
+fn labDepth(v:f32)->f32 {
+ return select(v*64.,exp2(v*log2(65.))-1.,labContour);
+}
+"""
     if neighbors:
         # Input coordinates are bottom-up in the library. ZGX samples
         # the retained mask in local, cropped logical pixels.
@@ -127,7 +134,7 @@ fn labBackdrop(uv:vec2f)->vec4f {
             """
  let p = (vec2f(uv.x,1.-uv.y)-labCrop.xy)/labCrop.zw;
  let s = zgx_sample(p*labSize);
- return select(vec4f(0.),vec4f(s.r*64.,s.gb*2.-1.,s.a),s.a>0.);
+ return select(vec4f(0.),vec4f(labDepth(s.r),s.gb*2.-1.,s.a),s.a>0.);
 """,
         )
         out += "\nvar<private> labCrop:vec4f;\n"
@@ -165,7 +172,27 @@ fn labBackdrop(uv:vec2f)->vec4f {
         out += "labCrop=rect;\n"
     if shape:
         out += """if(ip.color.a<0.001){return vec4f(0.);}
- labMask=vec4f(ip.color.r*64.,ip.color.gb*2.-1.,ip.color.a);
+ labContour=ip.params[3].z>0.5;
+ let maskPixels=max(ip.params[3].xy*rect.zw,vec2f(1.));
+ let pitch=ip.size/maskPixels;
+ let density=min(pitch.x,pitch.y)*ip.scale;
+ let contrast=select(1.,clamp(density*2.,1.,32.),labContour);
+ let coverage=clamp((ip.color.a-0.5)*contrast+0.5,0.,1.);
+ if(coverage<=0.){return vec4f(0.);}
+ // Average the quantized bevel and normals separately from the outline.
+ // Keep the tap spacing in mask space so highlights don't swim on zoom.
+ var material=ip.color.rgb;
+ if(density>1.){
+   let dx=vec2f(pitch.x*0.66,0.);
+   let dy=vec2f(0.,pitch.y*0.66);
+   let l=zgx_sample(ip.p-dx);
+   let r=zgx_sample(ip.p+dx);
+   let t=zgx_sample(ip.p-dy);
+   let b=zgx_sample(ip.p+dy);
+   let soft=(l.rgb*l.a+r.rgb*r.a+t.rgb*t.a+b.rgb*b.a+material*2.)/(l.a+r.a+t.a+b.a+2.);
+   material=mix(material,soft,smoothstep(1.,2.,density));
+ }
+ labMask=vec4f(labDepth(material.r),material.gb*2.-1.,coverage);
 """
     for key, val in [
         ("u_time", "ip.time*ip.params[0].x+ip.params[0].y"),
@@ -181,7 +208,7 @@ fn labBackdrop(uv:vec2f)->vec4f {
         out += f"{var}=LAB_{k};\n"
     out += (
         "labRun();\nreturn vec4f(labOut.rgb,labOut.a*ip.params[0].z"
-        + ("*ip.color.a" if shape else "")
+        + ("*coverage" if shape else "")
         + ");\n}\n"
     )
     probe = out

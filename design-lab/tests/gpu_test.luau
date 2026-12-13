@@ -24,7 +24,7 @@ function motion.elapsed()
 	return 1
 end
 function motion.mask(text, glyph, done)
-	done({ text = text, glyph = glyph })
+	done({ text = text, glyph = glyph, w = if glyph then 950 else 1536, h = if glyph then 156 else 864 }, text ~= "Legacy")
 end
 function motion.board(f, ...)
 	f(...)
@@ -194,6 +194,15 @@ local function check(id, shape)
 	end
 	if shape then
 		kids = render()
+		local image = kids[2][1]
+		local params = image.layer_params[4]
+		assert(params[1] == image.src.w and params[2] == image.src.h)
+		assert(params[3] == (if image.src.text == "Legacy" then 0 else 1))
+		local count = compiled
+		view:set({ x = -300, y = -10, zoom = 8 })
+		assert(render()[2][1].src == image.src and count == compiled)
+		local code = req(tab .. "gpu_src/" .. name).source
+		assert(code:find("labDepth(material.r)",1,true) and code:find("*coverage",1,true))
 	end
 	assert(active[id], id)
 	assert(#kids == 3)
@@ -251,4 +260,5 @@ for k, v in index do
 end
 check('shader/color-field\n\n{"u_colorA":"#ef0188","u_drift":0.12}')
 check('glyph/shader/chrome-pro\nSpring\n{"u_speed":0.4}', true)
+check("glyph/shader/chrome-pro\nLegacy\n{}", true)
 assert(compiled >= 6)

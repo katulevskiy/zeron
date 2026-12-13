@@ -48,6 +48,7 @@ local function world()
 		W.handlers[name] = fn
 	end
 	local index = {
+		["shader/chrome-pro"] = { id = "shader/chrome-pro", kind = "shader" },
 		["shader/silk"] = { id = "shader/silk", kind = "shader" },
 		["shader/color-field"] = { id = "shader/color-field", kind = "shader" },
 		["shader/soft-shape"] = { id = "shader/soft-shape", kind = "shader" },
@@ -166,6 +167,24 @@ test("a round trip: the worker's request, then the frame", function()
 	eq(p.result.base64, "P")
 	W.call("live_frame", { id = "shader/soft-shape" })
 	eq(W.next().id, "soft-shape-original")
+end)
+
+test("native contour masks require the worker to acknowledge their encoding", function()
+	local W = streamed()
+	for _, ack in {true, false} do
+		local task = W.call("live_frame", { id = "glyph/shader/chrome-pro", field = true, text = "Friday", contour = true })
+		local req = W.next()
+		ok(req.contour and req.glyph and req.field)
+		W.complete({ticket = req.ticket, base64 = "mask", contour = if ack then true else nil})
+		W.run(0.01)
+		eq(task.result.contour == true, ack)
+	end
+	local other = W.call("live_frame", { id = "shader/silk", contour = true })
+	local req = W.next()
+	ok(not req.contour)
+	W.complete({ticket = req.ticket, base64 = "image", contour = true})
+	W.run(0.01)
+	ok(not other.result.contour)
 end)
 
 test("frames come back within a few ms of the worker", function()

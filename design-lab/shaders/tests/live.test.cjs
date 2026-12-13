@@ -262,6 +262,44 @@ test('headless gallery: animated frames, switching, presets, uniforms, text, spe
       assert.equal(sha(prior.base64),sha((await f(live)).base64));
     });
 
+    await t.test('native contour masks sharpen zoomed text and preserve legacy layout', async () => {
+      const job = {id:'chrome-pro', field:true, time:0, text:'Fixed by Friday.'};
+      for (const glyph of [false, true]) {
+        const plain = await f({...job,glyph});
+        const encoded = await f({...job,glyph,contour:true});
+        assert.equal(plain.contour,undefined);
+        assert.equal(encoded.contour,true);
+        assert.deepEqual(imageInfo(encoded.base64).size,imageInfo(plain.base64).size);
+        assert.ok(encoded.base64.length < 3000000);
+        const stats = await s.g.page.evaluate(async (sources) => {
+          const result=[];
+          for(const src of sources) {
+            const mask = new Image();
+            mask.src='data:image/png;base64,'+src;
+            await mask.decode();
+            const canvas = document.createElement('canvas');
+            canvas.width=mask.width; canvas.height=mask.height;
+            const g=canvas.getContext('2d');
+            g.drawImage(mask,0,0);
+            const rgba=g.getImageData(0,0,mask.width,mask.height).data;
+            let partial=0, ink=0, rim=0;
+            for(let i=0;i<rgba.length;i+=4) {
+              const a=rgba[i+3];
+              if(a>0 && a<255) partial++;
+              if(a>=128) ink++;
+              if(a===255) rim=Math.max(rim,rgba[i]);
+            }
+            result.push({partial,ink,rim});
+          }
+          return result;
+        },[plain.base64,encoded.base64]);
+        const [flat,ramp]=stats;
+        assert.ok(ramp.partial>flat.partial*1.5,'continuous coverage around the contour');
+        assert.ok(Math.abs(ramp.ink/flat.ink-1)<0.01,'stable outline');
+        assert.ok(ramp.rim>flat.rim,'more depth levels for narrow bevels');
+      }
+    });
+
     await t.test('frost requires and samples the board, never the demo', async () => {
       await assert.rejects(f({id:'frost', time:0}), /backdrop/);
       for (const [i, color] of ['red','lime'].entries()) {

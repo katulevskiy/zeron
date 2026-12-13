@@ -92,7 +92,10 @@ function validateJob(job) {
   };
   const width = size('width'), height = size('height');
   const source = {};
-  if (job.field === true && id === 'chrome-pro') source.field = true;
+  if (job.field === true && id === 'chrome-pro') {
+    source.field = true;
+    if (job.contour === true) source.contour = true;
+  }
   if (job.inputId != null) {
     if (typeof job.inputId !== 'string' || !/^[0-9-]{1,80}$/.test(job.inputId)) bad('invalid input id');
     source.inputId = job.inputId;
@@ -185,7 +188,7 @@ function pageLoseContext() {
 
 // Pack the gallery's antialiased distance and normal map once per text
 // change. Keep its GL bindings intact when other effects are playing.
-function pageField({text,glyph}) {
+function pageField({text,glyph,contour}) {
   const saved = tex, oldShape = $('shape').value, oldLetters = $('letters').value;
   let field;
   try {
@@ -200,15 +203,29 @@ function pageField({text,glyph}) {
   const result=document.createElement('canvas');
   result.width=w; result.height=h;
   const g=result.getContext('2d'), im=g.createImageData(w,h);
+  // The bevel distance is deliberately blurred. It cannot double as the
+  // outline. Filter the original antialiased type into a short, continuous
+  // coverage ramp whose midpoint the GPU can resolve at display scale.
+  const stride=w*4;
+  function row(a) {
+    return field[a-4] + 2*field[a] + field[a+4];
+  }
   let x0=w,x1=0,y0=h,y1=0;
-  for (let y=0;y<h;y++) for(let x=0;x<w;x++) {
-    const i=((h-y-1)*w+x)*4,j=(y*w+x)*4;
-    if (!field[i+3]) continue;
-    x0=Math.min(x0,x); y0=Math.min(y0,y); x1=Math.max(x1,x); y1=Math.max(y1,y);
-    im.data[j]=field[i]*255/64;
+  for (let y=1;y<h-1;y++) for(let x=1;x<w-1;x++) {
+    const i=((h-y-1)*w+x)*4,j=(y*w+x)*4, a=i+3;
+    const coverage=contour ? (row(a-stride) + 2*row(a) + row(a+stride))/16 : field[a];
+    if (!coverage) continue;
+    // Keep the exact old crop. Padding the ramp must not resize glyphs.
+    if (field[a]) {
+      x0=Math.min(x0,x); y0=Math.min(y0,y); x1=Math.max(x1,x); y1=Math.max(y1,y);
+    }
+    // Preserve precision where the bevel turns most sharply. A linear
+    // 8-bit depth steps by 0.25, very visible on a narrow chrome rim.
+    const d=field[i];
+    im.data[j]=contour ? Math.log2(1+Math.max(0,d))*(255/Math.log2(65)) : d*255/64;
     im.data[j+1]=127.5*(1+field[i+1]);
     im.data[j+2]=127.5*(1+field[i+2]);
-    im.data[j+3]=255*field[i+3];
+    im.data[j+3]=255*coverage;
   }
   if (x0>x1) return null;
   g.putImageData(im,0,0);
@@ -299,9 +316,9 @@ function createLive(options = {}) {
     if (!meta) bad('unknown shader id: ' + j.id);
     if (j.preset != null && j.preset > meta.presets.length) bad('unknown preset ' + j.preset + ' for ' + j.id);
     if (j.field) {
-      const base64=await withTimeout(s.g.page.evaluate(pageField,{text:j.text,glyph:j.glyph}),setupTimeoutMs,'chrome mask');
+      const base64=await withTimeout(s.g.page.evaluate(pageField,{text:j.text,glyph:j.glyph,contour:j.contour}),setupTimeoutMs,'chrome mask');
       if (!base64) bad('Empty text mask');
-      return {ticket:j.ticket,base64};
+      return {ticket:j.ticket,base64,...(j.contour ? {contour:true} : {})};
     }
     const usesText = meta.usesText || j.glyph;
     let input = null;

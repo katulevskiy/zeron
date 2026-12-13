@@ -124,7 +124,7 @@ local function descriptor(id, cache, ready, root, at, layer)
 	if not program then
 		return
 	end
-	local bitmap
+	local bitmap, contour
 	if available[name] == "Image" then
 		local kind = require("./gpu_src/" .. name).reference
 		if kind then
@@ -142,23 +142,24 @@ local function descriptor(id, cache, ready, root, at, layer)
 			cache.n += 1
 			cache[k] = false
 			ui.after(0, function()
-				Motion.mask(text, glyph, function(b)
+				Motion.mask(text, glyph, function(b, encoded)
 					if not cache.alive then
 						return
 					end
 					if b then
-						cache[k] = b
+						cache[k] = { bitmap = b, contour = encoded }
 						ready:set(ready:peek() + 1)
 					end
 				end)
 			end)
 		end
-		bitmap = cache[k]
-		if not bitmap then
+		local mask = cache[k]
+		if not mask then
 			return
 		end
+		bitmap, contour = mask.bitmap, mask.contour
 	end
-	return { program = program, name = name, image = bitmap, glyph = glyph }
+	return { program = program, name = name, image = bitmap, glyph = glyph, contour = contour }
 end
 
 -- The local camera is the same affine view used by ui.canvas. Crop
@@ -195,6 +196,10 @@ local function element(e, view, speed, elapsed)
 		end
 	end
 	local params = { { speed, elapsed, e.op, 0 }, crop, { b.w, b.h, 0, 0 } }
+	if available[e.name] == "Shape" then
+		-- A cropped glyph bitmap has different dimensions from a full mask.
+		params[4] = { e.image.w, e.image.h, if e.contour then 1 else 0, 0 }
+	end
 	if e.name == "gif" then
 		a.src = e.image
 		a.fit = "cover"
