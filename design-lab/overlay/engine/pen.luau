@@ -42,6 +42,7 @@
 --   shader(name, shader) -> url?  a still image to show for a shader fill
 --                                 (the shader is kept and written back)
 --   script(uri, node) -> url?     a still image for a script node
+--   preview(uri, node) -> nodes?  native layers from a trusted renderer
 --   seed: string                  ids made for id-less nodes depend on it
 --                                 and the node's place only (default "pen")
 --   taken: {[id]=true} | (id)->bool   ids already used where it goes
@@ -1834,6 +1835,15 @@ function Imp:placeholder(n: any, vid: string, path: string): any
 		self.W.add("prompt", "prompt shown as a card with its text (editable, written back; not run)", vid)
 	elseif t == "script" then
 		local img = call(self.opts.script, n.scriptUri, copy(n))
+		local ok, preview = false, nil
+		if self.opts.preview then ok, preview = pcall(self.opts.preview, n.scriptUri, n) end
+		if ok and type(preview) == "table" then
+			out.children = {}
+			for i, child in preview do
+				table.insert(out.children, self:made(p, "preview-" .. i, child))
+			end
+			return out
+		end
 		out.cornerRadius = out.cornerRadius or 8
 		out.clip = if out.clip == nil then true else out.clip
 		if img then

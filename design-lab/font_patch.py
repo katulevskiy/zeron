@@ -166,6 +166,8 @@ WEIGHT_WORDS = ("thin", "hairline", "extralight", "extra light", "ultralight", "
 def base_family(family, meta_family=None):
     """The family a static face belongs to when its name table says only 'Poppins Medium' (no
     typographic family): the cache's meta.json family, else the name less a weight word."""
+    if meta_family and family.lower() == meta_family.lower():
+        return family  # e.g. Archivo Black is the family name.
     if meta_family and family.lower() != meta_family.lower() and family.lower().startswith(meta_family.lower() + " "):
         return meta_family
     low = family.lower()

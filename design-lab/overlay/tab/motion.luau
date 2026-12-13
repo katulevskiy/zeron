@@ -26,6 +26,7 @@
 -- top level touches no `ui`, no service and no other module.
 
 local M = {}
+M.stills = {} -- populated at assembly from the gallery motion flags
 
 M.FPS = 60 -- a lone shader, in front
 M.MULTI_FPS = 30 -- each, while several show
@@ -329,7 +330,7 @@ local function summarize(ids: { string }, t: number): (string, string?)
 				worse("unavailable", s.message or NO_RENDERER)
 			elseif s.frames == 0 then
 				worse("loading", LOADING)
-			elseif s.got_at and t - s.got_at > M.STALL_MS and not s.unseen then
+			elseif not s.still and s.got_at and t - s.got_at > M.STALL_MS and not s.unseen then
 				worse("loading", CATCHING)
 			end
 		else
@@ -478,6 +479,7 @@ local function stream(id: string): any
 	local s = streams[id]
 	if not s then
 		s = {
+            still = M.stills[id:match("^[^\n]+")] == true,
 			id = id,
 			inflight = {}, -- request → when it went
 			busy_n = 0,
@@ -584,11 +586,14 @@ function tick()
 		local at = (rr + k - 1) % n + 1
 		local s = stream(ids[at])
 		s.used = t
+        -- A static procedural fill depends only on its variant key. Keep
+        -- its decoded bitmap until the last visible use leaves the cache.
+        if s.still and s.bitmap then continue end
 		local interval, depth = base, ahead
 		if unseen(s, t) then
 			interval, depth = math.max(base, M.PROBE_MS), 1
 		end
-		if s.errors > 0 or s.kind then
+		if s.still or s.errors > 0 or s.kind then
 			depth = 1
 		end
 		local src = captures[s.id]

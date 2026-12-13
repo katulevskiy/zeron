@@ -55,6 +55,31 @@ def prepare():
         if s != (base/path).read_text():
             (base/path).write_text(s)
 
+    update("io", [
+        ("pub(crate) type Picked =", (HERE / "pen_assets.rs").read_text() + "\npub(crate) type Picked ="),
+        ('let picker = picker(opts, "Open")?;', """let project = cfg!(target_os="linux") && opts.as_ref()
+                    .and_then(|t| t.get::<bool>("pen_assets").ok()).unwrap_or(false);
+                let mut picker = picker(opts, "Open")?;
+                if project {
+                    picker.multiple = false;
+                    picker.title = "Open design including linked .pen images, shaders and scripts".into();
+                }"""),
+        ("Ok(Value::List(paths.iter().map(|p| file_value(p)).collect()))", """#[cfg(target_os="linux")]
+                    if project && let [path] = paths.as_slice()
+                        && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pen")) {
+                        let file = path.clone();
+                        let (tell, mut heard) = zgx::task::latest::<Option<Vec<(String,String)>>>();
+                        std::thread::spawn(move || tell.send(pen_assets::read(&file)));
+                        if let Some(Some(assets)) = heard.recv().await
+                            && let Value::Map(fields) = file_value(path) {
+                            let mut fields = fields.to_vec();
+                            let items = assets.into_iter().map(|(url, data)|
+                                Value::record([("url", Value::Str(url.into())), ("data", Value::Str(data.into()))]));
+                            fields.push((Rc::from("penAssets"), Value::List(items.collect())));
+                            return Ok(Value::List(vec![Value::record(fields)].into()));
+                        }
+                    }
+                    Ok(Value::List(paths.iter().map(|p| file_value(p)).collect()))""")])
     update("node", [
         ("impl UserData for BitmapUd {", "impl UserData for BitmapUd {\n"+(HERE/"bitmap.rs").read_text()),
         ("pub aux_click: Option<Handler>,", """pub aux_click: Option<Handler>,

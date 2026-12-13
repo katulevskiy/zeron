@@ -107,20 +107,29 @@ serve("import", function(args)'''),
         ui.invoke("zeron.compose.insert", {text=text, newDraft=true})''')])
     patch(root, "init", [
         ('require("./tab/dev").register(zeron, Shell, source_of, dark)', 'require("./tab/dev").register(zeron, Shell, source_of, dark, hold)'),
-        ('ui.read_file(f):after(function(text: string)', '''local ext = if type(f) == "table" then (f.name or ""):lower():match("%.([a-z]+)$") else nil
-        local artifact = if ext == "html" or ext == "htm" then "html" elseif ext == "zip" then "zip" else nil
-        local pending = if artifact then ui.read_file(f, {base64=true} :: any) else ui.read_file(f)
-        if artifact then zeron.toast("Importing static artwork locally…") end
-        pending:after(function(text: string)'''),
-        ('f.path else nil }):after(function(made: any)', 'f.path else nil }, {timeout=30}):after(function(made: any)'),
-        ('string.gsub(f.name, "%.zdesign$", "")', 'string.gsub(string.gsub(string.gsub(string.gsub(f.name, "%.pen%.json$", ""), "%.pen$", ""), "%.zreview$", ""), "%.zdesign$", "")'),
-        ('text = text, name = name, source = if type(f)', 'text = text, name = name, format = if artifact then artifact elseif type(f) == "table" and string.match(f.name or "", "%.pen%.?%w*$") then "pen" else nil, source = if type(f)'),
-        ('open(made.did, made.name, panel)\n\t\t\t\tif done', '''open(made.did, made.name, panel)
-                if made.warnings and #made.warnings > 0 then zeron.toast(tostring(made.warnings[1])) end
-                if done''')])
+        (('ui.open_files({ title = "Open design"', '-- Agents at work, by Design:'),
+         '''require("./tab/project_files").open(zeron, function(made: any)
+        if type(made) ~= "table" or not made.did then return end
+        open(made.did, made.name, panel)
+        if made.warnings and #made.warnings > 0 then zeron.toast(tostring(made.warnings[1])) end
+        if done then done() end
+        Assets.put_pictures(zeron, made.did, made.images or {}, function(msg: string)
+            if msg ~= "" then zeron.toast(`Design: {msg}`) end
+        end)
+    end)
+end
+
+''')])
+    patch(root, "service", [
+        ('Designs.delete(did)', 'require("./engine/pen_project").forget(did)\n    Designs.delete(did)')])
+    patch(root, "tab/shell", [
+        ('ui.presence(save_kind,', '''require("./project_files").exports(source, Kit, L, Look, require("./lab").save),
+        ui.presence(save_kind,''')])
     patch(root, "gallery", [
+        ('label = "Open design…",', 'label = "Open design or Pen document…",'),
+        ('ui.text { "Open…" },', 'ui.text { "Open .pen…" },'),
         ("Make one with New, open a .zdesign file, or ask an agent to design something.",
-         "Open a design, SVG or HTML artifact (.html or .zip)."),
+         "Open a .pen, .zdesign, SVG or HTML artifact (.html or .zip)."),
         ('local query = ui.use_state("")', '''local query = ui.use_state("")
         local mode = ui.use_state("designs")
         local library = require("./library")(ctx, panel)'''),
@@ -222,6 +231,10 @@ def main():
         shaders = json.loads((args.renders / "index.json").read_text())["shaders"]
         import gpu_build
         gpu_build.build(root,args.assets,shaders)
+        stills = sorted("shader/" + k for k, row in shaders.items()
+                        if row["kind"] == "Procedural" and row.get("motion") is False)
+        patch(root, "tab/motion", [("M.stills = {}", "M.stills = {" +
+              ",".join("[" + json.dumps(k) + "]=true" for k in stills) + "}")])
         inputs = sorted(k for k, v in shaders.items() if v["kind"] == "Image" and not v["inputs"]["text"])
         (root/"engine/image_effects.luau").write_text("return {"+",".join("["+json.dumps(k)+"]=true" for k in inputs)+"}\n")
         paths = [f for f in root.rglob("*") if f.is_file()]

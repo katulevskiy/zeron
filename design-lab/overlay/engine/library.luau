@@ -4,6 +4,7 @@ local entries = require("../catalog")
 local Search = require("./search")
 local presets = require("./presets")
 local Pen = require("./pen")
+local Project = require("./pen_project")
 local Images = require("./images")
 local Designs = require("./designs")
 local Files = require("./files")
@@ -131,7 +132,7 @@ function M.install(z, serve, emit, held)
             assert(design, warnings[1] or "Invalid SVG")
             return create(args.name or "Imported vector", design, warnings)
         end
-        local doc = z.json.decode(args.text)
+        local doc = z.json.decode((args.text:gsub("^\239\187\191","")))
         assert(type(doc) == "table", "Expected a JSON design document")
         if doc.format == "zeron-review/1" then
             local d, warnings = Review.unpack(doc, args.name)
@@ -139,15 +140,25 @@ function M.install(z, serve, emit, held)
             return {did=d.did, name=d.name, warnings=warnings, version=d.version}
         end
         if args.format == "pen" or doc[1] or string.match(tostring(doc.version), "^2%.") then
-            return create(args.name or "Imported design", M.convert(doc))
+            local result = Project.import(z, args, doc, shader, M.bind)
+            emit("designs", {})
+            return result
         end
         return nil
     end
 
+    local function packedShader(url)
+        for _, row in entries do
+            if row.kind == "shader" and row.path and row.body
+                and row.path:gsub("^out/editor/", ""):gsub("^out/", "") == url then
+                return read(row.body), row.id:sub(8)
+            end
+        end
+    end
+
     function M.export(d, format)
-        if format == "pen" then
-            local data, notes = Pen.toPen(d.doc)
-            return {text=Files.write(data), warnings=notes, name=d.name}
+        if format == "pen" or format == "pen-project" then
+            return Project.export(z, d, format == "pen-project", packedShader)
         elseif format == "zreview" then
             M.bind(d)
             local bundle, notes = Review.pack(d)

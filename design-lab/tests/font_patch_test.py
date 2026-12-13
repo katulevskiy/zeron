@@ -175,6 +175,7 @@ class FontPatchTest(unittest.TestCase):
         self.assertEqual((face["family"], face["weight"]), ("Poppins", 500))
         self.assertEqual(font_patch.base_family("DM Mono Medium"), "DM Mono")
         self.assertEqual(font_patch.base_family("Inter Display"), "Inter Display")
+        self.assertEqual(font_patch.base_family("Archivo Black", "Archivo Black"), "Archivo Black")
         s = self.run_integrate_again(register=True)
         self.assertIn(("Poppins", 500, "cache"), {(c["family"], c["weight"], c["source"]) for c in s["copied"]})
 

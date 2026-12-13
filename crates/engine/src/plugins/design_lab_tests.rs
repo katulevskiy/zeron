@@ -775,7 +775,11 @@ async fn design_lab_library_media_and_review() {
         "kit/pencil-welcome",
     ] {
         let d = lab
-            .tool_ok("design_library", library(id, "create"), Some(CHAT))
+            .tool_ok(
+                "design_library",
+                json!({"action":"create","id":id,"index":-1}),
+                Some(CHAT),
+            )
             .await;
         let did = d["did"].as_str().unwrap_or_else(|| panic!("{id}: {d}"));
         let reply = lab
@@ -812,6 +816,18 @@ async fn design_lab_library_media_and_review() {
         .await;
     assert_eq!(made["generationRequests"][0]["layer"], made["returned"]);
     let did = made["design"]["did"].as_str().unwrap();
+    let archive = lab
+        .service_ok("export", json!({"did":did,"format":"pen-project"}))
+        .await;
+    let shader = "shaders/aurora.glsl";
+    assert!(archive["text"].as_str().unwrap().contains(shader));
+    assert_eq!(archive["assets"][0]["name"], shader);
+    assert!(
+        archive["assets"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("uniform")
+    );
     let v = lab.version_of(did).await;
     let conflict = lab
         .execute_err(
@@ -886,7 +902,7 @@ async fn design_lab_renderer_and_catalogue() {
     };
     let agent = lab.tool_ok(
         "design_render",
-        json!({"id":"shader/aurora","text":"Lab"}),
+        json!({"id":"shader/aurora","text":"Lab","still":true}),
         Some(CHAT),
     );
     let (_, result) = tokio::join!(worker, agent);
@@ -912,7 +928,7 @@ async fn design_lab_renderer_and_catalogue() {
             let id = row["id"].as_str().unwrap();
             eprintln!("opening {id}");
             let d = lab
-                .service_ok("library", json!({"action":"create","id":id}))
+                .service_ok("library", json!({"action":"create","id":id,"index":-1}))
                 .await;
             assert!(d["did"].is_string(), "{d}");
             let scene = lab
@@ -991,4 +1007,124 @@ async fn design_lab_vector_search_and_generation() {
         .tool_ok("design_generate", json!({"ticket":ticket}), Some(CHAT))
         .await;
     assert!(gone["error"].is_string());
+}
+
+#[cfg(target_os = "linux")]
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../design-lab/pen_assets.rs"
+));
+
+/// Exercise the Linux picker reader with a local paged Pen project. Use a
+/// private fixture, never commit its contents or include them in assertion logs.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires DESIGN_LAB_PLUGIN and DESIGN_LAB_PEN (a .pen with linked assets)"]
+async fn design_lab_pen_file() {
+    let Some(file) = std::env::var_os("DESIGN_LAB_PEN") else {
+        eprintln!("Set DESIGN_LAB_PEN to run the local Pen project fixture");
+        return;
+    };
+    let file = PathBuf::from(file);
+    let text = std::fs::read_to_string(&file).unwrap();
+    let mut expected: Value = serde_json::from_str(&text).unwrap();
+    let lab = lab(true).await;
+    lab.boot().await;
+    let assets = pen_assets::read(&file).unwrap();
+    let mut refs = vec![];
+    for (url, data) in &assets {
+        if url.trim_start_matches("./").starts_with("images/") {
+            let put = lab.service("image_put", json!({"base64":data})).await;
+            assert_eq!(put["ok"], true, "upload: {}", put["message"]);
+            refs.push(json!({"url":url,"key":put["value"]["key"]}));
+        } else {
+            refs.push(json!({"url":url,"data":data}));
+        }
+    }
+    let reply = lab
+        .service(
+            "import",
+            json!({"format":"pen","name":"Market","text":text,"assets":refs}),
+        )
+        .await;
+    assert_eq!(reply["ok"], true, "import: {}", reply["message"]);
+    let made = &reply["value"];
+    eprintln!(
+        "imported {} companions, warnings: {}",
+        assets.len(),
+        made["warnings"]
+    );
+    assert!(made["images"].is_null());
+    let did = &made["did"];
+    let scene = lab
+        .service_ok("scene", json!({"did":did,"max_bytes":500000}))
+        .await;
+    assert!(scene["roots"].is_array());
+    let saved = lab
+        .service_ok("export", json!({"did":did,"format":"pen"}))
+        .await;
+    assert!(saved["text"].as_str() == Some(&text), "unchanged bytes");
+    let root = expected["children"][0]["children"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|v| v["type"] == "frame")
+        .unwrap();
+    root["name"] = json!("Round trip edit");
+    lab.service_ok(
+        "edit",
+        json!({"did":did,"ops":[{"op":"update","id":root["id"],"props":{"name":root["name"]}}]}),
+    )
+    .await;
+    let saved = lab
+        .service_ok("export", json!({"did":did,"format":"pen-project"}))
+        .await;
+    let copy: Value = serde_json::from_str(saved["text"].as_str().unwrap()).unwrap();
+    assert!(copy == expected, "edited project changed other fields");
+    let files = saved["assets"].as_array().unwrap();
+    assert_eq!(files.len(), assets.len());
+    for (url, bytes) in assets {
+        let f = files
+            .iter()
+            .find(|f| f["name"] == url.trim_start_matches("./"))
+            .unwrap();
+        let restored = if f["key"].is_string() {
+            lab.service_ok("image_get", json!({"key":f["key"]})).await["base64"].clone()
+        } else {
+            f["text"].clone()
+        };
+        assert!(restored.as_str() == Some(&bytes), "companion data mismatch");
+    }
+    lab.assert_source_untouched();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn design_lab_pen_picker_reads_only_project_companions() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("board");
+    fs::create_dir_all(base.join("images")).unwrap();
+    fs::write(base.join("images/local.png"), b"sample").unwrap();
+    fs::write(base.join("images/unreferenced.png"), b"skip").unwrap();
+    fs::write(dir.path().join("outside.png"), b"skip").unwrap();
+    fs::write(dir.path().join("test.js"), b"skip").unwrap();
+    symlink(dir.path(), base.join("scripts")).unwrap();
+    symlink(dir.path().join("outside.png"), base.join("images/link.png")).unwrap();
+    let project = base.join("test.pen");
+    let doc = json!({"children":[
+        {"type":"image","url":"images/local.png"},
+        {"type":"image","url":"images/local.png"},
+        {"type":"image","url":"images/link.png"},
+        {"type":"image","url":"images/../../outside.png"},
+        {"type":"image","url":dir.path().join("outside.png")},
+        {"type":"script","scriptUri":"scripts/test.js"},
+        {"type":"browser","url":"images/unreferenced.png"}
+    ]});
+    fs::write(&project, doc.to_string()).unwrap();
+    let files = pen_assets::read(&project).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].0, "images/local.png");
 }

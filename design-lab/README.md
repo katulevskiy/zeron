@@ -19,8 +19,16 @@ The launcher uses `~/.local/share/zeron-design-lab` for its own workspace, a loc
 1. Choose **Designs → Library → Shaders → Aurora**. Open the example scenes as editable frames, choose **Use live fill**, or render a PNG or looping GIF. Live fills take an optional text mask and JSON uniforms. The time field applies to exports. Live fills and GIFs loop when the board opens. The triangle starts a separate prototype player. Pause freezes live fills. The multiplier cycles through 1×, 2×, 4×, 8× and 0.5×.
 2. Open **Kits** and try a design system. Edit its layers, variables, components and variants in the canvas. **Objects** creates editable copies of 13 procedural examples. **Styles** contains style briefs and reference images. **Guides** searches local skills and supporting documents.
 3. Select a layer and press **Ctrl+P**. Search for a shader by name or choose **Fill from local image**. Try **Open in second window** to work on the same document alongside the panel.
-4. **Open** accepts `.pen`, scene arrays in `.pen.json`, SVG, `.zdesign` and `.zreview`. The palette exports Pen copies. Imported scripts remain inert. The converter keeps unsupported fields for round trips, flattens pages into one workspace and warns about approximations. Keep the source file. Pen copies may still refer to relative or local images. Use a review file to move the pictures with the design.
+4. **Open .pen…** accepts Pen documents, scene arrays in `.pen.json`, SVG, `.zdesign`, `.zreview` and HTML artifacts.
 5. For asynchronous review choose **Save review copy**. The reviewer opens the file, pins comments and saves a new review copy. In your original document use **Merge review comments**. This imports feedback without replacing your edits. Share the file yourself. It can contain design content, linked images and discussions.
+
+## Open and export a Pen project
+
+Select **Designs → Open .pen…** and choose the document. This creates an editable local copy. Keep the original next to its asset folders. The Linux Lab picker reads only referenced files directly in `images/` (PNG, JPEG, WebP, GIF), `shaders/` (GLSL) and `scripts/` (JS). It skips symlinks and remote resources. The automatic lookup handles up to 512 references and 32 MiB of companions per document, with 15 MiB per image and 1 MiB per text file. A missing image can be linked separately. Rebuild the Lab host with `design-lab/setup.sh` when upgrading from a checkout without this picker.
+
+The two buttons beside the design name save copies. **.pen** saves the document alone and keeps relative links. Choose **.zip** to include the available assets, particularly after adding local images or library shaders. Extract the ZIP first and open the enclosed `.pen` in Pen or Design Lab. The ordinary ZIP importer expects HTML. Both export actions also appear in **Ctrl+P**.
+
+An unedited Pen 2.x document opened as a `.pen` keeps its original bytes. After edits the converter rebuilds the document from the layer tree and retained Pen metadata. Pages share one canvas. Check warnings before replacing an original. Linked component libraries, embedded browsers and arbitrary scripts remain inactive. The Lab previews recognized circle text, contours, dot fields and price perforations using local drawing routines. It uses known library effects for shader previews and keeps imported source files for project export. Fonts and effects can look different in the two editors.
 
 ## Canvas GPU playback
 
@@ -127,5 +135,7 @@ node --test design-lab/shaders/tests/*.test.cjs
 cargo test -p zeron-engine --lib plugins::
 DESIGN_LAB_PLUGIN="$PWD/design-lab/build/design-lab" cargo test -p zeron-engine --lib design_lab_tests -- --ignored --test-threads=1
 ```
+
+On Linux, set `DESIGN_LAB_PEN` to a local paged Pen 2.x project with a frame on the first page to include the untouched export, one-field edit and linked asset checks. Use `--include-ignored` in place of `--ignored` to run the picker isolation check too.
 
 Engine fixtures create temporary profiles and keys. The image transport test uses a fixture in place of real model inference. Corpus tests check conversion and scene construction. They cannot establish visual parity for every imported document.

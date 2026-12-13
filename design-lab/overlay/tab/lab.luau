@@ -12,12 +12,26 @@ local function warnings(result)
 end
 
 function M.save(source, format)
-    zeron.service():call("export", {did=source.did, format=format}):after(function(result)
+    if source.save and source.save:peek() ~= "saved" then
+        report("Wait for the current edit to finish saving")
+        return false
+    end
+    local service = zeron.service()
+    local archive = format == "pen-project"
+    local extension = if archive then "zip" else format
+    service:call("export", {did=source.did, format=format}, {timeout=120}):after(function(result)
         warnings(result)
-        local filename = string.gsub(result.name or "Design", "[/\\:]", "-") .. "." .. format
-        ui.save_file({title="Save design copy", name=filename}):after(function(file)
+        local name = string.gsub(result.name or "Design", "[/\\:%c]", "-")
+        local filename = name .. "." .. extension
+        local title = if format=="pen" then "Save .pen beside its assets" else "Save design copy"
+        ui.save_file({title=title, name=filename}):after(function(file)
             if not file then return end
-            ui.write_file(file, result.text):after(function() report("Saved " .. filename) end, report)
+            local function saved() report("Saved " .. (file.name or filename)) end
+            if archive then
+                require("./project_files").archive(ui, service, file, name, result, saved, report)
+            else
+                ui.write_file(file, result.text):after(saved, report)
+            end
         end, report)
     end, report)
     return true
@@ -47,6 +61,7 @@ function M.actions(source, selection, edit, actions)
     end
     add("Open in second window", function() require("./dev").open(source.did, source.name) end)
     add("Export .pen copy…", function() M.save(source, "pen") end)
+    add("Export Pen project with assets…", function() M.save(source, "pen-project") end)
     add("Merge review comments…", function() M.merge(source) end)
     add("Fill from local image…", function()
         local ids = table.clone(selection())

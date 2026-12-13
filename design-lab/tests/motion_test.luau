@@ -292,6 +292,19 @@ local function unit(Motion, label)
 		eq(Motion.id_of(nil), nil, "nil")
 	end)
 
+	t("static materials draw once for each uniform variant and stay ready", function()
+		Motion.stills["shader/paper"] = true
+		local a = 'shader/paper\n\n{"u_color":"#000000"}'
+		local b = 'shader/paper\n\n{"u_color":"#ffffff"}'
+		local r = rig(Motion, {root("s1",0,0,{a,b}), root("s2",120,0,{a})})
+		r.U.advance(5000)
+		eq(#r.S.calls, 2)
+		eq(Motion.stats().streams[a].frames,1)
+		eq(Motion.stats().streams[b].frames,1)
+		eq(Motion.status().state,"playing")
+		r.detach()
+	end)
+
 	t("a visible shader gets frames and its item draws again", function()
 		local r = rig(Motion, { root("s1", 0, 0, { "shader/aurora" }) })
 		r.U.advance(100)
