@@ -1,5 +1,5 @@
 -- Exercise generated shaders and paint order with a stand-in for ZGX.
-local source = ...
+local source, backdropSource = ...
 local tab = "../build/design-lab/tab/"
 local index = require(tab .. "gpu_index")
 local motion = { KEY = "playing", SPEED_KEY = "speed", playing = true, speed = 1 }
@@ -70,6 +70,37 @@ function timeline.drawer()
 end
 local req = require
 local module = assert(loadstring(source))
+local backdrop = assert(loadstring(backdropSource))
+local captures, last, waiting = 0, nil, nil
+local draw = { listeners = {}, images = {}, draw_root = timeline.drawer(), fetch = true }
+function draw.picture_keys(nodes)
+	assert(#nodes == 2 and #nodes[2].fill == 1 and nodes[2].fill[1].k == "solid")
+	return { "photo" }
+end
+function draw.ensure(keys, cb)
+	assert(keys[1] == "photo")
+	waiting = cb
+end
+function mock.render_canvas(record, opts)
+	captures += 1
+	last = opts
+	local buffer = {}
+	record(buffer)
+	assert(#buffer[1] == 2 and not buffer[1][2].fill[2])
+	return {
+		after = function(_, ok)
+			ok("png")
+		end,
+	}
+end
+function mock.decode_image(png)
+	assert(png == "png")
+	return {
+		after = function(_, ok)
+			ok("pixel")
+		end,
+	}
+end
 setfenv(
 	module,
 	setmetatable({
@@ -81,7 +112,10 @@ setfenv(
 				return timeline
 			end
 			if id == "./draw" then
-				return { listeners = {}, images = {}, draw_root = timeline.drawer() }
+				return draw
+			end
+			if id == "./backdrop" then
+				return backdrop()
 			end
 			if id == "./motion" then
 				return motion
@@ -90,10 +124,14 @@ setfenv(
 		end,
 	}, { __index = getfenv() })
 )
+setfenv(backdrop, getfenv(module))
 local G = module()
 local function check(id, shape)
 	local paint = { live = id, mode = "cover" }
-	local box = { x = 0, y = 0, w = 300, h = 100 }
+	local box = { x = 7, y = 17, w = 1440, h = 616 }
+	if id == "shader/aurora" then
+		box = { x = 0, y = 0, w = 300, h = 100 }
+	end
 	local root = {
 		id = "root",
 		nodes = {
@@ -109,8 +147,51 @@ local function check(id, shape)
 		return root
 	end
 	local active = {}
-	local render = G.board({ id = "test", view = state({ x = 0, y = 0, zoom = 1 }) }, roots, active, "d")
+	local view = state({ x = 0, y = 0, zoom = 1 })
+	local render = G.board({ id = "test", view = view }, roots, active, "d")
+	local start = captures
 	local kids = render()
+	local name = id:match("shader/([%w%-]+)")
+	if index[name] == "Image" then
+		local spec = req(tab .. "gpu_src/" .. name)
+		assert(spec.source:find("ip.params[2].xy", 1, true))
+		local ref = spec.reference
+		if name == "frost" then
+			assert(ref == "height" and spec.source:find("fn lattice", 1, true))
+		elseif name == "smoke" or name == "smoke-original" or name == "noise-strings" or name == "smoosh" then
+			assert(ref == "uv")
+		end
+		if ref then
+			assert(spec.source:find("labReference=zgx_sample", 1, true))
+			assert(waiting and captures == start and not active[id])
+			waiting()
+			kids = render()
+			assert(last.width == 1 and last.height == 1 and last.scale == 1)
+			assert(math.abs(last.x - (6.5 + 0.004 * (if ref == "height" then 616 else 1440))) < 1e-6)
+			assert(math.abs(last.y - (16.5 + 616 * 0.996)) < 1e-6)
+			assert(kids[2][1].src == "pixel" and kids[2][1].fit == "fill")
+			view:set({ x = -4500, y = -1500, zoom = 4 })
+			kids = render()
+			assert(captures == start + 1 and kids[2][1].w() == 5760)
+			root.nodes = table.clone(root.nodes)
+			roots.rev += 1
+			waiting = nil
+			render()
+			assert(waiting)
+			waiting()
+			kids = render()
+			assert(captures == start + 2)
+		end
+		local params = kids[2][1].layer_params
+		assert(params[3][1] == 1440 and params[3][2] == 616)
+		assert(params[2][3] == 1 and params[2][4] == 1)
+		if name == "frost" then
+			backdrop()(mock, { root = root, at = 2, layer = 2 }, function(png)
+				assert(png == "png")
+			end)
+			assert(last.width == 1440 and last.height == 616 and last.x == 7 and last.y == 17)
+		end
+	end
 	if shape then
 		kids = render()
 	end

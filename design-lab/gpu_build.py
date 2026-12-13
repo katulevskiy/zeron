@@ -11,6 +11,7 @@ UNIFORM = re.compile(r"(?:(/\*\*(?:(?!\*/)[\s\S])*\*/)\s*)?uniform\s+(\w+)\s+(\w
 CHECK = """
 struct LayerInput { color:vec4f,p:vec2f,size:vec2f,time:f32,scale:f32,params:array<vec4f,4>,radii:vec4f }
 struct FillInput { p:vec2f,size:vec2f,time:f32,scale:f32,params:array<vec4f,4> }
+var<private> zgx_readable:vec4f;
 fn zgx_sample(p:vec2f)->vec4f {return vec4f(p,0.,1.);}
 fn zgx_backdrop(p:vec2f)->vec4f {return vec4f(p,0.,1.);}
 """
@@ -25,8 +26,28 @@ def run(source, *flags):
     return p.stdout
 
 
+def reference_uv(src):
+    # Frost divides its sample position by aspect before looking it up.
+    for expr, local in (
+        ("back(vec2(0.004))", "height"),
+        ("texture2D(u_backdrop, vec2(0.004)).rgb", "uv"),
+    ):
+        if expr in src:
+            return expr, local
+    return None
+
+
 def compile_one(src, row, name):
     shape = row["kind"] == "Shape"
+    if name == "frost":
+        # Shared lattice corners must hash identically from either cell.
+        # Materialize their integral coordinates before the float hash so
+        # GPU contraction cannot fold in the neighbouring cell's offset.
+        start = src.index("float vnoise(")
+        end = src.index("}", start)
+        noise = src[start:end].replace("hash21(", "lattice(")
+        corner = "float lattice(vec2 p){return hash21(vec2(ivec2(p)));}\n"
+        src = src[:start] + corner + noise + src[end:]
     # The gallery smooths the heated tips and limits the hue excursion.
     if name == "heated-shapes":
         src = src.replace("1.0-abs(x)/len", "1.0-sqrt(x*x+0.0025)/sqrt(len*len+0.0025)")
@@ -46,6 +67,11 @@ def compile_one(src, row, name):
     if neighbors:
         src = re.sub(r"textureSize\(u_(?:sdf|shape),\s*0\)", "ivec2(1536,864)", src)
     image = row["kind"] == "Image"
+    # These shaders classify foreground against a single backdrop texel.
+    # A clipped compositor copy cannot supply it after the camera pans.
+    reference = reference_uv(src) if image else None
+    if reference:
+        src = src.replace(reference[0], "labReference")
     fields = {}
     samplers = []
 
@@ -66,6 +92,8 @@ def compile_one(src, row, name):
     code = re.sub(r"precision\s+\w+\s+\w+\s*;", "", code)
     code = code.replace("gl_FragColor", "labOut").replace("gl_FragCoord", "labCoord")
     prefix = "#version 450\nvec4 labOut;vec4 labCoord;\n"
+    if reference:
+        prefix += "vec3 labReference;\n"
     for sampler in samplers:
         fn = "labField" if sampler in ("u_shape", "u_sdf") else "labBackdrop"
         code = re.sub(r"texture(?:2D)?\(\s*" + sampler + r"\s*,", fn + "(", code)
@@ -77,8 +105,10 @@ def compile_one(src, row, name):
     out = out.replace("fn main(", "fn labRun(")
     out = re.sub(
         r"fn labBackdrop\(.*?\n}",
-        """fn labBackdrop(uv:vec2f)->vec4f {
- return zgx_backdrop(clamp(vec2f(uv.x,1.-uv.y),vec2f(0.),vec2f(1.))*labSize);
+        """var<private> labBounds:vec4f;
+fn labBackdrop(uv:vec2f)->vec4f {
+ let p = vec2f(uv.x,1.-uv.y)*labSize;
+ return zgx_backdrop(clamp(p,labBounds.xy,labBounds.zw));
 }""",
         out,
         flags=re.DOTALL,
@@ -111,7 +141,25 @@ def compile_one(src, row, name):
  let uv=ip.p/ip.size;
  let rect=ip.params[1];
  let st=rect.xy+uv*rect.zw;
- labCoord=vec4f(st.x*768.,(1.-st.y)*432.,0.,1.);
+"""
+    resolution = "vec2f(768.,432.)"
+    if image:
+        # Use document points for all distances and the true aspect ratio.
+        # ip.size is the on-screen size and varies with camera zoom.
+        resolution = "max(ip.params[2].xy,vec2f(1.))"
+    out += f""" let labResolution={resolution};
+ labCoord=vec4f(vec2f(st.x,1.-st.y)*labResolution,0.,1.);
+"""
+    if "var<private> labBounds" in out:
+        # The pinned ZGX compositor exposes the visible read rectangle in
+        # layer points. Stay inside its edge so linear interpolation can't
+        # pull adjacent canvas chrome or a neighbouring frame into the blur.
+        out += """let mid=(zgx_readable.xy+zgx_readable.zw)*0.5;
+ let inset=vec2f(1.5/ip.scale);
+ labBounds=vec4f(min(mid,zgx_readable.xy+inset),max(mid,zgx_readable.zw-inset));
+"""
+    if reference:
+        out += """labReference=zgx_sample(labSize*0.5).rgb;
 """
     if neighbors:
         out += "labCrop=rect;\n"
@@ -121,8 +169,8 @@ def compile_one(src, row, name):
 """
     for key, val in [
         ("u_time", "ip.time*ip.params[0].x+ip.params[0].y"),
-        ("u_resolution", "vec2f(768.,432.)"),
-        ("u_mouse", "vec2f(384.,216.)"),
+        ("u_resolution", "labResolution"),
+        ("u_mouse", "labResolution*0.5"),
     ]:
         if f"var<private> {key}:" in out:
             out += f"{key}={val};\n"
@@ -143,7 +191,7 @@ def compile_one(src, row, name):
             ({"float": "0.", "int": "0"}.get(typ, typ + "f(0.)")) + ";",
         )
     run(CHECK + probe, "check")
-    return out, fields
+    return out, fields, reference and reference[1]
 
 
 def build(root, assets, shaders):
@@ -176,7 +224,7 @@ def build(root, assets, shaders):
             continue
         try:
             src = path.read_text()
-            source, fields = compile_one(src, row, name)
+            source, fields, reference = compile_one(src, row, name)
         except ValueError as e:
             print("fallback", name, str(e)[:108])
             continue
@@ -187,7 +235,9 @@ def build(root, assets, shaders):
         (work / (key + ".luau")).write_text(
             "return {source=[=["
             + source
-            + "]=],default="
+            + "]=],"
+            + (f"reference='{reference}'," if reference else "")
+            + "default="
             + str(row["render"].get("preset") or 0)
             + ",fields="
             + lua(fields)

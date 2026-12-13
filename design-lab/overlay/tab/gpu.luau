@@ -75,7 +75,33 @@ local function compile(key, name, preset, values)
 	print("design-lab GPU fallback", name, tostring(shader):sub(1, 200))
 end
 
-local function descriptor(id, cache, ready)
+-- References belong to a scene revision, not to the shared shader program.
+-- A camera move never re-records the canvas. Keep the key weak so edits
+-- don't retain old scenes and their images.
+local function reference(cache, ready, root, at, layer, kind)
+	local entries = cache.refs[root.nodes]
+	if not entries then
+		entries = {}
+		cache.refs[root.nodes] = entries
+	end
+	if entries[at] == nil then
+		entries[at] = false
+		local function complete(bitmap)
+			if not cache.alive then return end
+			entries[at] = bitmap or "failed"
+			ready:set(ready:peek() + 1)
+		end
+		local src = { root = root, at = at, layer = layer, reference = kind }
+		require("./backdrop")(ui, src, function(png)
+			if not cache.alive then return end
+			if not png then return complete(nil) end
+			ui.decode_image(png):after(complete, function() complete(nil) end)
+		end)
+	end
+	return entries[at]
+end
+
+local function descriptor(id, cache, ready, root, at, layer)
 	if id:sub(1, 4) == "gif/" then
 		local key = id:sub(5)
 		if not Draw.images[key] then
@@ -99,7 +125,15 @@ local function descriptor(id, cache, ready)
 		return
 	end
 	local bitmap
-	if available[name] == "Shape" then
+	if available[name] == "Image" then
+		local kind = require("./gpu_src/" .. name).reference
+		if kind then
+			bitmap = reference(cache, ready, root, at, layer, kind)
+			if not bitmap or bitmap == "failed" then
+				return
+			end
+		end
+	elseif available[name] == "Shape" then
 		local k = (if glyph then "g:" else "m:") .. (text or "")
 		if cache[k] == nil then
 			if cache.n >= 16 then
@@ -152,7 +186,7 @@ local function element(e, view, speed, elapsed)
 		pointer_events = "none",
 	}
 	local crop = { 0, 0, 1, 1 }
-	if e.mode == "cover" and not e.glyph then
+	if e.mode == "cover" and not e.glyph and available[e.name] ~= "Image" then
 		local k = (b.w / b.h) / (16 / 9)
 		if k > 1 then
 			crop = { 0, (1 - 1 / k) / 2, 1, 1 / k }
@@ -160,7 +194,7 @@ local function element(e, view, speed, elapsed)
 			crop = { (1 - k) / 2, 0, k, 1 }
 		end
 	end
-	local params = { { speed, elapsed, e.op, 0 }, crop }
+	local params = { { speed, elapsed, e.op, 0 }, crop, { b.w, b.h, 0, 0 } }
 	if e.name == "gif" then
 		a.src = e.image
 		a.fit = "cover"
@@ -171,7 +205,7 @@ local function element(e, view, speed, elapsed)
 		a.layer_clock = speed > 0
 		if e.image then
 			a.src = e.image
-			a.fit = if e.glyph then "fill" else "cover"
+			a.fit = if e.glyph or available[e.name] == "Image" then "fill" else "cover"
 		else
 			a.bg = "#00000001"
 		end
@@ -258,7 +292,7 @@ local function plan(list, cache, ready, speed, tracks)
 					and j == #it.fill
 					and (not p.gif or speed == 1)
 				then
-					e = descriptor(p.live, cache, ready)
+					e = descriptor(p.live, cache, ready, root, i, j)
 				end
 				if not e then
 					skipped[p.live] = true
@@ -423,7 +457,7 @@ local function animated(group, children, view, position)
 end
 
 function G.board(spec, roots, native, did)
-	local cache = { n = 0, alive = true }
+	local cache = { n = 0, alive = true, refs = setmetatable({}, { __mode = "k" }) }
 	local ready = ui.use_state(0)
 	local timeline, revision, position = Timeline.signals()
 	local st = ui.use_state(Motion.playing)

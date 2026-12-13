@@ -18,6 +18,7 @@ class NativeShaders(unittest.TestCase):
                 LAB / "tests/gpu_test.luau",
                 "-a",
                 (LAB / "overlay/tab/gpu.luau").read_text(),
+                (LAB / "overlay/tab/backdrop.luau").read_text(),
             ],
             capture_output=True,
             check=False,
@@ -28,6 +29,10 @@ class NativeShaders(unittest.TestCase):
         self.assertGreaterEqual(len(shaders), 6)
         host = LAB / "build/native-72036e0/crates/zgx-gpu/src"
         prefix = (host / "draw.wgsl").read_text() if host.exists() else ""
+        if host.exists():
+            self.assertIn(
+                "var<private> zgx_readable:vec4<f32>;", (host / "lib.rs").read_text()
+            )
         for i, shader in enumerate(shaders):
             with self.subTest(i=i):
                 run(prefix + CHECK + shader, "check")

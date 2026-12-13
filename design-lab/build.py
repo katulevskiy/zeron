@@ -182,7 +182,7 @@ def manifest(root):
          dict(svg="string", name="string"), ["svg"]),
         ("design_generate", "Generate a local image with a configured offline model. Poll the returned ticket with this tool. Supply did for a fill or omit to create a design.",
          dict(did="string", prompt="string", ticket="string", width="integer", height="integer", seed="integer"), []),
-        ("design_render", "Get a looping live shader by default. Keep the entire fill including pen. Place filters above the artwork. Only use still=true for PNG or gif=true for a short GIF. Supply did to obtain an image fill, or omit to create a design. Requires the optional local worker.",
+        ("design_render", "Get a looping live shader by default. Keep the entire fill including pen. Place one live filter above editable artwork. Avoid stacking a baked copy beneath it, which doubles text. Only use still=true for PNG or gif=true for a short GIF. Supply did to obtain an image fill, or omit to create a design. Requires the optional local worker.",
          dict(did="string", id="string", text="string", time="number", preset="string", uniforms="string", gif="boolean", still="boolean"), ["id"]),
         ("design_media", "Attach base64 PNG, JPEG, GIF or WebP locally. Use zeron plugin design-image DID FILE for files. Returns a fill.",
          dict(did="string", base64="string"), ["did", "base64"])]:

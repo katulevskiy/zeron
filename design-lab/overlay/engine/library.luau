@@ -227,8 +227,11 @@ function M.install(z, serve, emit, held)
         assert(not args.preset or args.preset=="", "Use uniforms for live fills or still=true for a baked preset")
         local fill = live_fill(row,args,z)
         local d = if args.did then held(args.did) else create(row.title, artwork(row,fill))
+        local backdrop = require("./image_effects")[row.id:sub(8)] or false
         return {did=d.did,name=d.name,fill=fill,width=960,height=540,live=true,
-            backdrop=require("./image_effects")[row.id:sub(8)] or false}
+            backdrop=backdrop,placement=if backdrop then
+                "Size a single overlay to the artwork below it. Remove any baked copy of the effect to avoid double text."
+                else nil}
     end)
     serve("library", library)
     z.tool({name="design_library", run=library})
